@@ -3,13 +3,9 @@
 # Immutable specs (`docs/superpowers/specs/**`) and protected CI/infra paths
 # are always refused by `.gc/scripts/checks/docs-sync-trigger.py`.
 mappings:
-  - pattern: "scripts/migrations/*.sql"
+  - pattern: "src/factory_dashboard/cli.py"
     docs:
       - docs/RUNBOOK.md
-  - pattern: "scripts/*"
-    docs:
-      - docs/RUNBOOK.md
-      - README.md
-  - pattern: "ui/src/app/api/*"
+  - pattern: "src/factory_dashboard/server.py"
     docs:
       - docs/RUNBOOK.md

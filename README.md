@@ -1,8 +1,24 @@
-# HTA Software Factory Project Starter
+# factory-dashboard
 
-Template repository seeded by `scripts/new-project --template-repo rileydev/hta-factory-starter`.
+Read-only, stdlib-only Python 3.12+ live dashboard and Fleet Aggregator snapshot server for Gas City (`gc-factory-drain` v4) workspaces.
 
-Included defaults:
-- **AWS RunsOn CI** (`.github/workflows/ci.yml`) — zero GitHub-hosted Action minutes; rejects bare `ubuntu-*`/`macos-*`/`windows-*` runners.
-- **Mergify Serial Merge Queue** (`.mergify.yml`) — auto-merges green PRs on `^(rileydev|hta)/` branches carrying the `merge-queue` label.
-- **Triggered `docs-sync` Runbook Scaffolding** (`docs/docs-map.yml` + `docs/RUNBOOK.md`) — keeps project docs and operator runbooks automatically synced via Gas City (`gpt-6.2-sol:medium`) whenever migrations, scripts, API routes, or environment variables change.
+## Architecture
+
+- **Zero runtime dependencies**: pure Python 3.12+ standard library (`ThreadingHTTPServer`, `json`, `urllib`, `dataclasses`, `tomllib`) plus a zero-build dark-mode static web UI.
+- **Loopback + Coder subpath native**: binds `127.0.0.1:8374`, enforces a DNS-rebinding `Host` allowlist (`~/.gc/supervisor.toml` + `GC_EXTERNAL_ACCESS_URL` + `FACTORY_DASHBOARD_ALLOWED_HOSTS`, returning `421 Misdirected Request`), and serves identically at `/` and `/@<owner>/<workspace>.main/apps/factory-dashboard/`.
+- **Panels 1–5**:
+  1. Live worker & `gc-factory-drain` v4 state (`drain-status.json`, `drain-attempted.json`, `draft-polish-state.json`, `drain-runs.jsonl`, `drain.pause`, `drain.lock`).
+  2. Open `hta/gc/*` PR shepherd queue, CI/Mergify status, and persisted `R_lean` Chair 1 / Chair 2 review transcripts (`reviews/<bead>/`).
+  3. Beads backlog counts, read-only LiteLLM budget telemetry (never exposing secrets), and cgroup v2 CPU/RAM/swap telemetry.
+  4. Unbuffered SSE live `drain.log` stream with severity/bead filtering and byte-offset resume.
+  5. Phase-2 Fleet Aggregator JSON contract (`GET /api/snapshot`, `factory-dashboard.snapshot.v1`).
+
+## Local Setup & Verification
+
+```bash
+bash .gc/setup-env.sh
+.venv/bin/ruff check src tests
+.venv/bin/ruff format --check src tests
+.venv/bin/pyright --project pyproject.toml
+.venv/bin/pytest -q --cov=factory_dashboard --cov-fail-under=80
+```

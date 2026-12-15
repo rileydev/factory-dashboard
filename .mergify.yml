@@ -26,3 +26,4 @@ merge_protections:
       - base = main
     success_conditions:
       - check-success = Enforce AWS RunsOn CI policy
+      - check-success = Python CI (lint, typecheck, tests)

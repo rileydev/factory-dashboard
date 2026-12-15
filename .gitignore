@@ -1,9 +1,29 @@
 .env
 .env.*
 .venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+*.egg-info/
 __pycache__/
 *.pyc
+build/
+dist/
 node_modules/
 .DS_Store
-.gc/
+.gc/*
+!.gc/setup-env.sh
+schemas/
 worktrees/
+
+# Beads / Dolt files (added by bd init)
+.dolt/
+*.db
+.beads-credential-key
+.beads/proxieddb/
+*.gate.lock*
+
+# Gas City
+.beads/*
+!.beads/identity.toml
