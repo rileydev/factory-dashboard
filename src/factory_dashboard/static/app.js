@@ -227,67 +227,85 @@
   }
 
   // ---- log stream ----
-  var logES = null, logPaused = false, logRetry = null, logCursor = "", logFilterKey = null;
-  function logLine(text, level) {
+  var logES = null, logPaused = false, logRetry = null;
+  var pausedLogLines = [], replacePausedHistory = false;
+  function appendLogLines(lines, replaceHistory) {
     var c = $("log-container");
-    c.appendChild(el("div", text, level || "INFO"));
-    while (c.childNodes.length > MAX_LOG_LINES) { c.removeChild(c.firstChild); }
+    if (replaceHistory) { clear(c); }
+    while (c.childNodes.length + lines.length > MAX_LOG_LINES) { c.removeChild(c.firstChild); }
+    c.append(...lines);
     if ($("log-autoscroll").checked) { c.scrollTop = c.scrollHeight; }
   }
-  function logStatus(t, cls) { var e = $("log-status"); e.textContent = t; e.className = "badge " + cls; }
+  function logLine(line, replaceHistory) {
+    if (!logPaused) { appendLogLines([line], replaceHistory); return; }
+    if (replaceHistory) {
+      pausedLogLines.length = 0;
+      replacePausedHistory = true;
+    }
+    if (pausedLogLines.length === MAX_LOG_LINES) { pausedLogLines.shift(); }
+    pausedLogLines.push(line);
+  }
+  function updateLogStatus() {
+    var e = $("log-status"), text = "idle", cls = "";
+    if (logPaused) { text = "paused"; cls = "warn"; }
+    else if (logES && logES.readyState === EventSource.OPEN) { text = "streaming"; cls = "connected"; }
+    else if (logES || logRetry !== null) { text = "reconnecting"; cls = "warn"; }
+    e.textContent = text; e.className = "badge " + cls;
+  }
   function connectLogs() {
     if (logES) { logES.close(); logES = null; }
     if (logRetry) { clearTimeout(logRetry); logRetry = null; }
-    if (logPaused || typeof EventSource === "undefined") { return; }
+    if (typeof EventSource === "undefined") { return; }
     var bead = encodeURIComponent($("log-bead").value.trim());
     var level = encodeURIComponent($("log-level").value);
-    var filterKey = bead + "|" + level;
-    if (filterKey !== logFilterKey) { logFilterKey = filterKey; logCursor = ""; }
-    var replaceHistory = !logCursor;
-    var url = basePath + "/api/logs/stream?lines=" + (replaceHistory ? "100" : "0") + "&bead=" + bead + "&level=" + level;
-    if (logCursor) { url += "&last_event_id=" + encodeURIComponent(logCursor); }
+    var lastEventId = "", replaceHistory = true;
+    var url = basePath + "/api/logs/stream?lines=100&bead=" + bead + "&level=" + level;
     var es = new EventSource(url);
     logES = es;
-    es.onopen = function () { logStatus("streaming", "connected"); };
+    es.onopen = function () { if (es === logES) { updateLogStatus(); } };
     var onMsg = function (ev) {
       if (es !== logES) { return; }
-      if (ev.lastEventId) { logCursor = ev.lastEventId; }
+      lastEventId = ev.lastEventId;
       var text = ev.data, lvl = "INFO";
       try {
         var o = JSON.parse(ev.data);
         text = o.raw || ((o.ts_utc || "") + " [" + (o.level || "") + "] " + (o.bead_id || "") + " " + (o.message || ""));
         lvl = o.level || "INFO";
       } catch (e) { /* plain text line */ }
-      if (replaceHistory) {
-        clear($("log-container"));
-        replaceHistory = false;
-      }
-      logLine(text, lvl);
+      logLine(el("div", text, lvl), replaceHistory);
+      replaceHistory = false;
     };
     es.onmessage = onMsg;
     es.addEventListener("log", onMsg);
     es.onerror = function () {
       if (es !== logES) { return; }
-      logStatus("reconnecting", "warn");
-      replaceHistory = !logCursor;
+      replaceHistory = !lastEventId;
       // Native reconnection resends Last-Event-ID; only rebuild if the browser gave up.
-      if (es.readyState === 2) {
+      if (es.readyState === EventSource.CLOSED) {
         logES = null;
-        if (!logPaused) { logRetry = setTimeout(connectLogs, 3000); }
+        logRetry = setTimeout(connectLogs, 3000);
       }
+      updateLogStatus();
     };
   }
   function initLogs() {
-    var refilter = function () { clear($("log-container")); connectLogs(); };
+    var refilter = function () {
+      clear($("log-container"));
+      pausedLogLines.length = 0;
+      replacePausedHistory = false;
+      connectLogs();
+    };
     $("log-bead").addEventListener("change", refilter);
     $("log-level").addEventListener("change", refilter);
     $("log-pause").addEventListener("click", function () {
       logPaused = !logPaused;
       $("log-pause").textContent = logPaused ? "Resume" : "Pause";
-      if (logPaused) {
-        if (logES) { logES.close(); logES = null; }
-        logStatus("paused", "warn");
-      } else { connectLogs(); }
+      if (!logPaused && pausedLogLines.length) {
+        appendLogLines(pausedLogLines, replacePausedHistory);
+        pausedLogLines.length = 0;
+        replacePausedHistory = false;
+      }
+      updateLogStatus();
     });
     connectLogs();
   }
