@@ -14,6 +14,7 @@ from typing import Any
 
 from factory_dashboard.models import (
     CheckStatus,
+    DraftPolishEntry,
     DrainSnapshot,
     FactoryPR,
     PRFeedSnapshot,
@@ -360,7 +361,7 @@ class PRReviewsService:
             )
         shepherd_by_pr = {}
         shepherd_by_bead = {}
-        polish_by_key: dict[str, Any] = {}
+        polish_by_key: dict[str, DraftPolishEntry] = {}
         if drain is not None:
             if drain.repo_slug in ("", self._repo_slug):
                 shepherd_by_pr = {s.pr_number: s for s in drain.active_shepherd_prs}
@@ -370,6 +371,10 @@ class PRReviewsService:
         for pr in prs:
             sh = shepherd_by_pr.get(pr.number) or shepherd_by_bead.get(pr.bead_id)
             pol = polish_by_key.get(f"{self._repo_slug}#{pr.number}")
+            if pol is None and drain is not None and drain.repo_slug == self._repo_slug:
+                legacy = polish_by_key.get(str(pr.number))
+                if legacy is not None and legacy.bead_id == pr.bead_id:
+                    pol = legacy
             joined.append(
                 FactoryPR(
                     **{

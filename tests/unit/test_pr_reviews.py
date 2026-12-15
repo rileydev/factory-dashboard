@@ -352,16 +352,44 @@ def test_shepherd_join_skips_other_repo(tmp_path: Path) -> None:
 def test_polish_key_is_repo_qualified(tmp_path: Path) -> None:
     svc = PRReviewsService(tmp_path, "o/r", runner=FakeRunner([_pr(7, "a")]))
     drain = DrainSnapshot(
+        repo_slug="o/r",
         draft_polish=(
             DraftPolishEntry(key="other/r#7", pr_number=7, bead_id="a", passes=9),
             DraftPolishEntry(key="o/r#7", pr_number=7, bead_id="a", passes=1),
+            DraftPolishEntry(key="7", pr_number=7, bead_id="a", passes=3, last_status="retry"),
         ),
     )
-    assert svc.get_snapshot(drain).prs[0].draft_polish_passes == 1
+    (pr,) = svc.get_snapshot(drain).prs
+    assert (pr.draft_polish_passes, pr.draft_polish_status) == (1, "")
     only_other = DrainSnapshot(
         draft_polish=(DraftPolishEntry(key="other/r#7", pr_number=7, bead_id="a", passes=9),)
     )
     assert svc.get_snapshot(only_other).prs[0].draft_polish_passes == 0
+
+
+@pytest.mark.parametrize(
+    ("repo_slug", "bead_id", "expected"),
+    [
+        ("o/r", "b", (3, "retry")),
+        ("o/r", "a", (0, "")),
+        ("other/r", "b", (0, "")),
+        ("", "b", (0, "")),
+    ],
+)
+def test_legacy_polish_requires_matching_repo_and_bead(
+    tmp_path: Path, repo_slug: str, bead_id: str, expected: tuple[int, str]
+) -> None:
+    svc = PRReviewsService(tmp_path, "o/r", runner=FakeRunner([_pr(8, "b")]))
+    drain = DrainSnapshot(
+        repo_slug=repo_slug,
+        draft_polish=(
+            DraftPolishEntry(key="8", pr_number=8, bead_id=bead_id, passes=3, last_status="retry"),
+        ),
+    )
+
+    (pr,) = svc.get_snapshot(drain).prs
+
+    assert (pr.draft_polish_passes, pr.draft_polish_status) == expected
 
 
 def test_trailing_newline_filename_ignored(tmp_path: Path) -> None:
