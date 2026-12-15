@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>factory-dashboard</title>
+  <link rel="stylesheet" href="./static/styles.css">
+</head>
+<body>
+  <header id="header" class="header">
+    <h1>factory-dashboard</h1>
+    <span id="ws-identity" class="muted"></span>
+    <span id="drain-badge" class="badge">missing</span>
+    <span id="stale-badge" class="badge warn" hidden>stale</span>
+    <span id="refresh-error" class="badge bad" hidden></span>
+    <span id="sse-status" class="badge">connecting</span>
+    <a id="snapshot-link" class="link" href="./api/snapshot" target="_blank" rel="noopener noreferrer">Panel 5: /api/snapshot (JSON)</a>
+  </header>
+  <main>
+    <section id="panel-1" class="panel"><h2>Panel 1 — Live Worker &amp; Drain State</h2>
+      <div id="kpis" class="kpis"></div>
+      <h3>Active Builders</h3><div id="builders"></div>
+      <h3>Active PR Shepherds</h3><div id="shepherds"></div>
+      <h3>Draft Polish Queue</h3><div id="polish"></div>
+      <h3>Recent Runs</h3><div id="runs"></div>
+    </section>
+    <section id="panel-2" class="panel"><h2>Panel 2 — Open hta/gc/* PRs &amp; R_lean Reviews</h2>
+      <div id="prs"></div>
+    </section>
+    <section id="panel-3" class="panel"><h2>Panel 3 — Backlog, Budget &amp; Cgroup Telemetry</h2>
+      <div id="backlog"></div>
+      <div id="budget"></div>
+      <div id="telemetry"></div>
+    </section>
+    <section id="panel-4" class="panel"><h2>Panel 4 — Live drain.log</h2>
+      <div class="controls">
+        <input id="log-bead" type="text" placeholder="bead id filter" aria-label="Bead filter">
+        <select id="log-level" aria-label="Severity">
+          <option value="ALL">ALL</option><option value="INFO">INFO</option>
+          <option value="WARN">WARN</option><option value="ERROR">ERROR</option>
+        </select>
+        <button id="log-pause" type="button">Pause</button>
+        <label><input id="log-autoscroll" type="checkbox" checked> auto-scroll</label>
+        <span id="log-status" class="badge">idle</span>
+      </div>
+      <div id="log-container" class="log" role="log"></div>
+    </section>
+  </main>
+  <aside id="review-drawer" class="drawer" hidden>
+    <div class="drawer-head"><h2 id="review-title">Review</h2>
+      <button id="review-close" type="button">Close</button></div>
+    <div id="review-body"></div>
+  </aside>
+  <script>window.__BASE_PATH__ = "{{BASE_PATH}}";</script>
+  <script src="./static/app.js"></script>
+</body>
+</html>
