@@ -1,0 +1,438 @@
+"""Panel 3 telemetry: Beads backlog, read-only LiteLLM budget, cgroup v2 sampler."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import subprocess
+import time
+import urllib.request
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from factory_dashboard.models import (
+    BeadsBacklog,
+    BudgetSnapshot,
+    SystemTelemetry,
+    utc_now,
+)
+
+REDACTED = "[REDACTED]"
+_FACTORY_ALLOW = frozenset({"factory-ready", "pursuits-code", "amco-followup"})
+_FACTORY_DENY = frozenset(
+    {
+        "pursuits-manual",
+        "pursuits-pilot",
+        "ops-manual",
+        "factory-control",
+        "bead-factory",
+        "factory-parked",
+    }
+)
+_MB = 1024.0 * 1024.0
+
+
+def scrub_secret(text: str, secret: str) -> str:
+    """Replace raw and URL-encoded occurrences of ``secret`` with ``[REDACTED]``."""
+    if not secret:
+        return text
+    parts = []
+    for char in secret:
+        encoded = "".join(f"%{byte:02x}" for byte in char.encode("utf-8"))
+        # Form encoding also represents a space with a literal plus.
+        literal = "[ +]" if char == " " else re.escape(char)
+        parts.append(f"(?:(?i:{encoded})|{literal})")
+    return re.sub("".join(parts), REDACTED, text)
+
+
+# --------------------------------------------------------------------------- Beads
+def _parse_issue_list(stdout: str) -> list[dict[str, Any]]:
+    if not stdout or not stdout.strip():
+        raise ValueError("empty JSON output from bd")
+    data = json.loads(stdout)
+    if isinstance(data, dict):
+        data = data.get("issues")
+    if not isinstance(data, list):
+        raise ValueError("expected JSON list from bd")
+    return [i for i in data if isinstance(i, dict)]
+
+
+def _labels(issue: dict[str, Any]) -> set[str]:
+    raw = issue.get("labels")
+    if not isinstance(raw, list):
+        return set()
+    return {x for x in raw if isinstance(x, str)}
+
+
+def _is_factory_ready(issue: dict[str, Any]) -> bool:
+    if issue.get("status") != "open":
+        return False
+    if issue.get("assignee"):
+        return False
+    issue_type = issue.get("issue_type")
+    if not isinstance(issue_type, str) or issue_type not in {"task", "bug"}:
+        return False
+    labels = _labels(issue)
+    return bool(labels & _FACTORY_ALLOW) and not (labels & _FACTORY_DENY)
+
+
+def _beads_unavailable(error: str) -> BeadsBacklog:
+    return BeadsBacklog(source="unavailable", checked_utc=utc_now(), error=error)
+
+
+def read_beads_backlog(
+    repo_dir: Path,
+    beads_dir: Path | None = None,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    timeout_s: float = 15.0,
+) -> BeadsBacklog:
+    """Summarise the Beads backlog; never raises."""
+    try:
+        run = runner or subprocess.run
+        env = {k: v for k, v in os.environ.items() if k != "LITELLM_API_KEY"}
+        if beads_dir is not None:
+            env["BEADS_DIR"] = str(beads_dir)
+        source = "prod_beads_dir" if beads_dir else "local"
+        outputs: list[list[dict[str, Any]]] = []
+        for cmd in (
+            ["bd", "list", "--all", "--limit", "0", "--json"],
+            ["bd", "ready", "--limit", "200", "--json"],
+        ):
+            command = " ".join(cmd[:2])
+            proc = run(
+                cmd,
+                cwd=str(repo_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+            if proc.returncode != 0:
+                # Never echo stderr: it may contain credentials.
+                return _beads_unavailable(f"{command} failed with exit status {proc.returncode}")
+            try:
+                outputs.append(_parse_issue_list(proc.stdout))
+            except (ValueError, TypeError):
+                return _beads_unavailable(f"{command} returned invalid output")
+        issues, ready = outputs
+        return BeadsBacklog(
+            available=True,
+            source=source,
+            ready=len(ready),
+            factory_ready=sum(1 for i in ready if _is_factory_ready(i)),
+            in_progress=sum(1 for i in issues if i.get("status") == "in_progress"),
+            blocked=sum(1 for i in issues if i.get("status") == "blocked" or i.get("is_blocked")),
+            closed=sum(1 for i in issues if i.get("status") == "closed"),
+            total=len(issues),
+            checked_utc=utc_now(),
+        )
+    except Exception:  # noqa: BLE001 - contract: never raise
+        return _beads_unavailable("Beads backlog collection failed")
+
+
+# --------------------------------------------------------------------------- LiteLLM
+def _num(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        result = float(value)
+    except OverflowError as exc:
+        raise ValueError("numeric field out of range") from exc
+    if not math.isfinite(result):
+        raise ValueError("numeric field not finite")
+    return result
+
+
+def read_litellm_budget(
+    base_url: str,
+    api_key: str,
+    *,
+    opener: Callable[..., Any] | None = None,
+    timeout_s: float = 5.0,
+) -> BudgetSnapshot:
+    """Read key budget from LiteLLM ``/key/info`` (read-only, secret-safe)."""
+    if not base_url or not api_key:
+        return BudgetSnapshot(
+            available=False, checked_utc=utc_now(), error="LiteLLM not configured"
+        )
+    open_fn = opener or urllib.request.urlopen
+    try:
+        req = urllib.request.Request(
+            base_url.rstrip("/") + "/key/info",
+            headers={"Accept": "application/json"},
+            method="GET",
+        )
+        # Unredirected: never forwarded to another origin on a redirect.
+        req.add_unredirected_header("Authorization", f"Bearer {api_key}")
+        resp = open_fn(req, timeout=timeout_s)
+        try:
+            body = resp.read()
+        finally:
+            close = getattr(resp, "close", None)
+            if callable(close):
+                close()
+        if isinstance(body, bytes):
+            body = body.decode("utf-8")
+        payload = json.loads(body)
+        if not isinstance(payload, dict):
+            raise ValueError("unexpected LiteLLM payload")
+        info = payload.get("info", payload)
+        if not isinstance(info, dict):
+            raise ValueError("unexpected LiteLLM info payload")
+        spend = _num(info.get("spend"))
+        max_budget = _num(info.get("max_budget"))
+        remaining = None
+        util = None
+        if spend is not None and max_budget is not None and max_budget > 0:
+            remaining = max(0.0, max_budget - spend)
+            util = round(spend / max_budget * 100.0, 2)
+        alias = info.get("key_alias")
+        reset = info.get("budget_reset_at")
+        return BudgetSnapshot(
+            available=True,
+            key_alias=scrub_secret(alias, api_key) if isinstance(alias, str) else "",
+            spend_usd=spend,
+            max_budget_usd=max_budget,
+            remaining_usd=remaining,
+            utilization_pct=util,
+            budget_reset_at=scrub_secret(reset, api_key) if isinstance(reset, str) else "",
+            checked_utc=utc_now(),
+        )
+    except Exception as exc:  # noqa: BLE001 - contract: never raise
+        msg = scrub_secret(f"{type(exc).__name__}: {exc}", api_key)[:300]
+        return BudgetSnapshot(available=False, checked_utc=utc_now(), error=msg)
+
+
+# --------------------------------------------------------------------------- cgroup
+def _read_text(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _read_int(path: Path) -> int | None:
+    text = _read_text(path)
+    if text is None:
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return None  # includes "max"
+
+
+def _read_kv(path: Path) -> dict[str, int]:
+    out: dict[str, int] = {}
+    text = _read_text(path)
+    if not text:
+        return out
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            try:
+                out[parts[0]] = int(parts[1])
+            except ValueError:
+                continue
+    return out
+
+
+def _read_meminfo(path: Path) -> dict[str, int]:
+    """Return meminfo values in bytes."""
+    out: dict[str, int] = {}
+    text = _read_text(path)
+    if not text:
+        return out
+    for line in text.splitlines():
+        key, _, rest = line.partition(":")
+        parts = rest.split()
+        if not parts:
+            continue
+        try:
+            val = int(parts[0])
+        except ValueError:
+            continue
+        out[key.strip()] = val * 1024 if len(parts) > 1 and parts[1].lower() == "kb" else val
+    return out
+
+
+def _pct(used: float | None, limit: float | None) -> float | None:
+    if used is None or not limit or limit <= 0:
+        return None
+    return round(used / limit * 100.0, 2)
+
+
+def _mb(value: float | None) -> float | None:
+    return None if value is None else round(value / _MB, 2)
+
+
+class CgroupTelemetrySampler:
+    """Sample cgroup v2 CPU / memory / swap with /proc/meminfo fallback."""
+
+    def __init__(
+        self,
+        cgroup_root: Path = Path("/sys/fs/cgroup"),
+        meminfo_path: Path = Path("/proc/meminfo"),
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._root = cgroup_root
+        self._meminfo = meminfo_path
+        self._clock = clock or time.monotonic
+        self._prev: tuple[float, int] | None = None
+
+    def _cpu(self) -> tuple[float | None, float | None, int | None, int | None, bool]:
+        quota_cores: float | None = None
+        cpu_pct: float | None = None
+        nr_throttled: int | None = None
+        throttled_usec: int | None = None
+        cpu_max = _read_text(self._root / "cpu.max")
+        if cpu_max:
+            parts = cpu_max.split()
+            if len(parts) == 2 and parts[0] != "max":
+                try:
+                    period = int(parts[1])
+                    if period > 0:
+                        quota_cores = int(parts[0]) / period
+                except ValueError:
+                    pass
+        stat = _read_kv(self._root / "cpu.stat")
+        usage = stat.get("usage_usec")
+        nr_throttled = stat.get("nr_throttled")
+        throttled_usec = stat.get("throttled_usec")
+        if usage is not None:
+            now = self._clock()
+            if self._prev is not None:
+                dt_s = now - self._prev[0]
+                if dt_s > 0 and usage >= self._prev[1]:
+                    cores = (usage - self._prev[1]) / (dt_s * 1_000_000)
+                    if quota_cores and quota_cores > 0:
+                        cores /= quota_cores
+                    cpu_pct = round(cores * 100.0, 2)
+            self._prev = (now, usage)
+        else:
+            self._prev = None
+        return quota_cores, cpu_pct, nr_throttled, throttled_usec, usage is not None
+
+    def _memory(self) -> dict[str, int | None]:
+        meminfo = _read_meminfo(self._meminfo)
+        current = _read_int(self._root / "memory.current")
+        limit = _read_int(self._root / "memory.max")
+        host_total = meminfo.get("MemTotal")
+        host_avail = meminfo.get("MemAvailable")
+        used = None
+        avail = None
+        # Choose host metrics together whenever the cgroup pair is incomplete.
+        if (current is None or limit is None) and host_total is not None and host_avail is not None:
+            limit = host_total
+            avail = host_avail
+            used = host_total - host_avail
+        elif current is not None:
+            inactive = _read_kv(self._root / "memory.stat").get("inactive_file", 0)
+            used = max(0, current - inactive)
+            if limit is not None:
+                avail = max(0, limit - used)
+        elif limit is None:
+            limit = host_total
+
+        swap_cur = _read_int(self._root / "memory.swap.current")
+        swap_lim = _read_int(self._root / "memory.swap.max")
+        if swap_cur is None or swap_lim is None:
+            host_swap_total = meminfo.get("SwapTotal")
+            host_swap_free = meminfo.get("SwapFree")
+            if host_swap_total is not None and host_swap_free is not None:
+                swap_lim = host_swap_total
+                swap_cur = max(0, host_swap_total - host_swap_free)
+            elif swap_cur is None and swap_lim is None:
+                swap_lim = host_swap_total
+        return {
+            "limit": limit,
+            "used": used,
+            "avail": avail,
+            "swap_limit": swap_lim,
+            "swap_used": swap_cur,
+        }
+
+    def sample(self) -> SystemTelemetry:
+        try:
+            quota, cpu_pct, nr_thr, thr_us, has_usage = self._cpu()
+            mem = self._memory()
+            have_mem = mem["used"] is not None or mem["limit"] is not None
+            have_cpu = has_usage or any(v is not None for v in (quota, nr_thr, thr_us))
+            if not (have_mem or have_cpu):
+                return SystemTelemetry(
+                    available=False, checked_utc=utc_now(), error="no cgroup or meminfo metrics"
+                )
+            return SystemTelemetry(
+                available=True,
+                cpu_quota_cores=quota,
+                cpu_pct=cpu_pct,
+                cpu_nr_throttled=nr_thr,
+                cpu_throttled_usec=thr_us,
+                mem_limit_mb=_mb(mem["limit"]),
+                mem_used_mb=_mb(mem["used"]),
+                mem_avail_mb=_mb(mem["avail"]),
+                mem_pct=_pct(mem["used"], mem["limit"]),
+                swap_limit_mb=_mb(mem["swap_limit"]),
+                swap_used_mb=_mb(mem["swap_used"]),
+                swap_pct=_pct(mem["swap_used"], mem["swap_limit"]),
+                checked_utc=utc_now(),
+            )
+        except Exception:  # noqa: BLE001 - contract: never raise
+            return SystemTelemetry(
+                available=False, checked_utc=utc_now(), error="system telemetry sampling failed"
+            )
+
+
+# --------------------------------------------------------------------------- service
+class TelemetryService:
+    """TTL-cached facade over the Panel 3 collectors."""
+
+    def __init__(
+        self,
+        repo_dir: Path,
+        *,
+        beads_dir: Path | None = None,
+        litellm_base_url: str = "",
+        litellm_api_key: str = "",
+        beads_cache_ttl_s: float = 20.0,
+        budget_cache_ttl_s: float = 30.0,
+        runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+        opener: Callable[..., Any] | None = None,
+        sampler: CgroupTelemetrySampler | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._repo_dir = repo_dir
+        self._beads_dir = beads_dir
+        self._base_url = litellm_base_url
+        self._api_key = litellm_api_key
+        self._beads_ttl = beads_cache_ttl_s
+        self._budget_ttl = budget_cache_ttl_s
+        self._runner = runner
+        self._opener = opener
+        self._clock = clock or time.monotonic
+        self._sampler = sampler or CgroupTelemetrySampler(clock=self._clock)
+        self._beads: tuple[float, BeadsBacklog] | None = None
+        self._budget: tuple[float, BudgetSnapshot] | None = None
+
+    def get_beads_backlog(self) -> BeadsBacklog:
+        now = self._clock()
+        if self._beads is not None and now - self._beads[0] < self._beads_ttl:
+            return self._beads[1]
+        value = read_beads_backlog(self._repo_dir, self._beads_dir, runner=self._runner)
+        self._beads = (now, value)
+        return value
+
+    def get_budget(self) -> BudgetSnapshot:
+        now = self._clock()
+        if self._budget is not None and now - self._budget[0] < self._budget_ttl:
+            return self._budget[1]
+        value = read_litellm_budget(self._base_url, self._api_key, opener=self._opener)
+        self._budget = (now, value)
+        return value
+
+    def get_system_telemetry(self) -> SystemTelemetry:
+        return self._sampler.sample()
