@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  runson-policy:
+    name: Enforce AWS RunsOn CI policy
+    runs-on: runs-on=${{ github.run_id }}/runner=2cpu-linux-x64/image=ubuntu24-full-x64
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Reject bare GitHub-hosted runners
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+          bad = []
+          for p in sorted(list(pathlib.Path(".github/workflows").glob("*.yml")) + list(pathlib.Path(".github/workflows").glob("*.yaml"))):
+              for i, line in enumerate(p.read_text().splitlines(), 1):
+                  s = line.strip()
+                  if s and not s.startswith("#") and re.match(r"^runs-on\s*:\s*['\"]?(ubuntu-|macos-|windows-)", s, re.IGNORECASE):
+                      bad.append(f"{p}:{i}: {s}")
+          if bad:
+              print("ERROR: bare GitHub-hosted runner found (must use AWS RunsOn):", file=sys.stderr)
+              print("\n".join(bad), file=sys.stderr)
+              sys.exit(1)
+          print("OK: all workflows route to AWS RunsOn")
+          PY

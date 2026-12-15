@@ -1,0 +1,28 @@
+# yaml-language-server: $schema=https://docs.mergify.com/mergify-configuration-schema.json
+
+merge_queue:
+  mode: serial
+  max_parallel_checks: 1
+  status_comments: outcomes
+  queued_label: merge-queue-queued
+  checking_label: merge-queue-checking
+  dequeued_label: merge-queue-dequeued
+
+merge_protections_settings:
+  reporting_method: check-runs
+  post_comment: false
+  auto_merge_conditions:
+    - base = main
+    - -draft
+    - -conflict
+    - -label = do-not-merge
+    - -label = merge-queue-dequeued
+    - head ~= ^(rileydev|hta)/
+    - label = merge-queue
+
+merge_protections:
+  - name: Require AWS RunsOn CI green
+    if:
+      - base = main
+    success_conditions:
+      - check-success = Enforce AWS RunsOn CI policy

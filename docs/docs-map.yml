@@ -1,0 +1,15 @@
+# Maps operational code paths to runbooks/docs kept fresh automatically by
+# Gas City's triggered `docs-sync` stage (`codex-docs` / `gpt-6.2-sol:medium`).
+# Immutable specs (`docs/superpowers/specs/**`) and protected CI/infra paths
+# are always refused by `.gc/scripts/checks/docs-sync-trigger.py`.
+mappings:
+  - pattern: "scripts/migrations/*.sql"
+    docs:
+      - docs/RUNBOOK.md
+  - pattern: "scripts/*"
+    docs:
+      - docs/RUNBOOK.md
+      - README.md
+  - pattern: "ui/src/app/api/*"
+    docs:
+      - docs/RUNBOOK.md
