@@ -53,7 +53,8 @@ def test_scrub_secret() -> None:
     assert scrub_secret("abc", "") == "abc"
 
 
-def test_beads_counts_and_filtering(tmp_path: Path) -> None:
+def test_beads_counts_and_filtering(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BEADS_DIR", str(tmp_path / "inherited"))
     listing = [
         {"status": "in_progress"},
         {"status": "blocked"},
@@ -78,11 +79,17 @@ def test_beads_counts_and_filtering(tmp_path: Path) -> None:
     assert (res.ready, res.factory_ready) == (8, 2)
     assert calls[0][0] == ["bd", "list", "--all", "--limit", "0", "--json"]
     assert calls[1][0] == ["bd", "ready", "--limit", "200", "--json"]
-    assert calls[0][1]["env"]["BEADS_DIR"] == str(tmp_path / "b")
+    assert all(kw["env"]["BEADS_DIR"] == str(tmp_path / "b") for _, kw in calls)
 
 
-def test_beads_local_source_and_dict_payload(tmp_path: Path) -> None:
+def test_beads_local_source_and_dict_payload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BEADS_DIR", str(tmp_path / "inherited"))
+
     def run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        assert "BEADS_DIR" not in kw["env"]
+        assert kw["cwd"] == str(tmp_path)
         return _cp(json.dumps({"issues": [_issue()]}))
 
     res = read_beads_backlog(tmp_path, runner=run)
@@ -110,6 +117,18 @@ def test_beads_failures(tmp_path: Path) -> None:
 def test_budget_not_configured() -> None:
     assert read_litellm_budget("", KEY).error == "LiteLLM not configured"
     assert not read_litellm_budget("http://x", "").available
+
+
+@pytest.mark.parametrize("character", ["\n", "\r", "\x00", "\x7f", "\udcff", "\u0100"])
+def test_budget_rejects_invalid_header_keys(character: str) -> None:
+    def op(req: Any, timeout: float) -> None:
+        pytest.fail("invalid API key reached the opener")
+
+    key = f"sk-invalid-left{character}invalid-right"
+    res = read_litellm_budget("http://llm", key, opener=op)
+    assert not res.available and res.error == "Invalid LiteLLM API key"
+    dumped = json.dumps(res.to_dict())
+    assert "sk-invalid-left" not in dumped and "invalid-right" not in dumped
 
 
 class _Resp:
@@ -357,6 +376,38 @@ def test_budget_fields_redact_mixed_url_encodings() -> None:
     assert res.available
     assert res.key_alias == "alias [REDACTED]"
     assert res.budget_reset_at == "reset [REDACTED]"
+
+
+@pytest.mark.parametrize("encoded", ["sk-a%2fb+c-%E9", "sk-a%2Fb+c-%c3%A9"])
+def test_budget_redacts_encoded_non_ascii_keys(encoded: str) -> None:
+    key = "sk-a/b+c-é"
+
+    def error(req: Any, timeout: float) -> _Resp:
+        raise ValueError(f"request failed: {encoded}")
+
+    def success(req: Any, timeout: float) -> _Resp:
+        return _Resp(json.dumps({"key_alias": encoded, "budget_reset_at": encoded}).encode())
+
+    failed = read_litellm_budget("http://llm", key, opener=error)
+    assert not failed.available and failed.error == "ValueError: request failed: [REDACTED]"
+    assert encoded not in json.dumps(failed.to_dict())
+
+    budget = read_litellm_budget("http://llm", key, opener=success)
+    assert budget.available
+    assert budget.key_alias == budget.budget_reset_at == "[REDACTED]"
+    assert encoded not in json.dumps(budget.to_dict())
+
+
+def test_budget_errors_redact_escaped_header_keys() -> None:
+    key = "sk-a'b\\é"
+
+    def op(req: Any, timeout: float) -> _Resp:
+        header = req.get_header("Authorization")
+        raise ValueError(f"{header!r} {header.encode('latin-1')!r} {header.encode('utf-8')!r}")
+
+    res = read_litellm_budget("http://llm", key, opener=op)
+    assert not res.available and res.error.count("[REDACTED]") == 3
+    assert "sk-a" not in json.dumps(res.to_dict())
 
 
 def test_authorization_not_redirectable() -> None:

@@ -36,16 +36,28 @@ _MB = 1024.0 * 1024.0
 
 
 def scrub_secret(text: str, secret: str) -> str:
-    """Replace raw and URL-encoded occurrences of ``secret`` with ``[REDACTED]``."""
+    """Redact raw, URL-encoded, and Python-escaped occurrences of ``secret``."""
     if not secret:
         return text
+
+    escaped = {repr(secret)[1:-1], repr(secret.encode("utf-8", "surrogatepass"))[2:-1]}
+    if all(ord(char) <= 0xFF for char in secret):
+        escaped.add(repr(secret.encode("latin-1"))[2:-1])
+    escaped.discard(secret)
+
     parts = []
     for char in secret:
-        encoded = "".join(f"%{byte:02x}" for byte in char.encode("utf-8"))
+        encoded = "".join(f"%{byte:02x}" for byte in char.encode("utf-8", "surrogatepass"))
+        # http.client encodes header values as Latin-1.
+        if 0x80 <= ord(char) <= 0xFF:
+            encoded += f"|%{ord(char):02x}"
         # Form encoding also represents a space with a literal plus.
         literal = "[ +]" if char == " " else re.escape(char)
         parts.append(f"(?:(?i:{encoded})|{literal})")
-    return re.sub("".join(parts), REDACTED, text)
+
+    patterns = [re.escape(value) for value in sorted(escaped, key=len, reverse=True)]
+    patterns.append("".join(parts))
+    return re.sub("|".join(patterns), REDACTED, text)
 
 
 # --------------------------------------------------------------------------- Beads
@@ -93,7 +105,9 @@ def read_beads_backlog(
     """Summarise the Beads backlog; never raises."""
     try:
         run = runner or subprocess.run
-        env = {k: v for k, v in os.environ.items() if k != "LITELLM_API_KEY"}
+        env = os.environ.copy()
+        env.pop("LITELLM_API_KEY", None)
+        env.pop("BEADS_DIR", None)
         if beads_dir is not None:
             env["BEADS_DIR"] = str(beads_dir)
         source = "prod_beads_dir" if beads_dir else "local"
@@ -159,6 +173,10 @@ def read_litellm_budget(
     if not base_url or not api_key:
         return BudgetSnapshot(
             available=False, checked_utc=utc_now(), error="LiteLLM not configured"
+        )
+    if any(not 0x20 <= ord(char) <= 0xFF or char == "\x7f" for char in api_key):
+        return BudgetSnapshot(
+            available=False, checked_utc=utc_now(), error="Invalid LiteLLM API key"
         )
     open_fn = opener or urllib.request.urlopen
     try:
