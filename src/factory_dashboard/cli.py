@@ -176,7 +176,8 @@ def resolve_config(
         port = int(port)
     except (TypeError, ValueError):
         raise ValueError(f"invalid port: {port!r}") from None
-    coder_url = _validated_coder_url(_pick(args.coder_url, env, "CODER_URL", base.coder_url))
+    coder_url = _pick(args.coder_url, env if fleet else {}, "CODER_URL", base.coder_url)
+    coder_url = _validated_coder_url(coder_url)
     beads = _pick(args.beads_dir, env, "GC_PROD_BEADS_DIR", None)
     hosts_raw = _pick(args.allowed_hosts, env, "FACTORY_DASHBOARD_ALLOWED_HOSTS", "")
     hosts = tuple(h.strip() for h in str(hosts_raw).split(",") if h.strip())

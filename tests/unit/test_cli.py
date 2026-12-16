@@ -16,6 +16,9 @@ import pytest
 from factory_dashboard import cli
 from factory_dashboard.models import DashboardConfig
 
+TOKEN = "tok-SENTINEL-coder-123"
+LLM = "sk-SENTINEL-litellm-456"
+
 
 @pytest.fixture(autouse=True)
 def _no_infer(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -101,12 +104,24 @@ def test_invalid_env_port_exits(capsys: pytest.CaptureFixture[str]) -> None:
     assert exc.value.code == 2
 
 
-def test_dry_run(capsys: pytest.CaptureFixture[str]) -> None:
-    env = {"CODER_URL": "https://coder.example/coder/"}
-    assert cli.main(["--dry-run", "--port", "1111"], env=env) == 0
-    data = json.loads(capsys.readouterr().out)
+@pytest.mark.parametrize(
+    ("mode", "coder_url", "expected_url"),
+    [
+        pytest.param([], f"https://user:{TOKEN}@coder.example", "", id="single-workspace"),
+        pytest.param(
+            ["--fleet"], "https://coder.example/coder/", "https://coder.example/coder", id="fleet"
+        ),
+    ],
+)
+def test_dry_run(
+    capsys: pytest.CaptureFixture[str], mode: list[str], coder_url: str, expected_url: str
+) -> None:
+    assert cli.main([*mode, "--dry-run", "--port", "1111"], env={"CODER_URL": coder_url}) == 0
+    output = capsys.readouterr().out
+    assert TOKEN not in output
+    data = json.loads(output)
     assert data["config"]["port"] == 1111
-    assert data["config"]["coder_url"] == "https://coder.example/coder"
+    assert data["config"]["coder_url"] == expected_url
     assert "allowed_hosts" in data["security_policy"]
 
 
@@ -207,7 +222,8 @@ def test_install_cleans_tmp_on_failure(tmp_path: Path, monkeypatch: pytest.Monke
 
 
 def test_main_print_unit(capsys: pytest.CaptureFixture[str]) -> None:
-    assert cli.main(["--print-systemd-unit"], env={}) == 0
+    env = {"CODER_URL": "https://coder.example/?tenant=staging"}
+    assert cli.main(["--print-systemd-unit"], env=env) == 0
     assert "[Service]" in capsys.readouterr().out
 
 
@@ -361,7 +377,7 @@ def test_main_serves_and_shuts_down(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         cli.signal, "signal", lambda sig, handler: server.handlers.__setitem__(sig, handler)
     )
-    assert cli.main([], env={}) == 0
+    assert cli.main([], env={"CODER_URL": "https://coder.example/?tenant=staging"}) == 0
     assert server.shutdown_called and server.closed
     assert set(server.handlers) == {signal.SIGTERM, signal.SIGINT}
 
@@ -408,10 +424,6 @@ def test_render_unit_absolute_relative_paths_and_newline(tmp_path: Path) -> None
     assert str(Path("beads").absolute()) in exec_line
     assert "\\n" in exec_line
     assert len(text.splitlines()) == 12
-
-
-TOKEN = "tok-SENTINEL-coder-123"
-LLM = "sk-SENTINEL-litellm-456"
 
 
 class _Proc:
@@ -656,7 +668,6 @@ def test_main_print_fleet_unit(capsys: pytest.CaptureFixture[str]) -> None:
 @pytest.mark.parametrize(
     "flags",
     [
-        ["--dry-run"],
         ["--fleet", "--dry-run"],
         ["--fleet"],
         ["--print-fleet-systemd-unit"],
@@ -685,6 +696,19 @@ def test_main_rejects_credential_bearing_coder_url(
     assert "invalid Coder URL" in result.err
     assert TOKEN not in result.err
     assert list(tmp_path.iterdir()) == []
+
+
+def test_single_dry_run_rejects_explicit_credential_bearing_url(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    url = f"https://user:{TOKEN}@coder.example"
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--dry-run", "--coder-url", url], env={})
+    assert exc.value.code == 2
+    result = capsys.readouterr()
+    assert result.out == ""
+    assert "invalid Coder URL" in result.err
+    assert TOKEN not in result.err
 
 
 def test_render_fleet_unit_rejects_credential_bearing_coder_url() -> None:
