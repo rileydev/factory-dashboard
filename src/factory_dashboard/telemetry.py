@@ -16,7 +16,7 @@ import urllib.request
 from collections import deque
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict, Unpack
 
 from factory_dashboard.models import (
     BeadsBacklog,
@@ -43,6 +43,15 @@ _FACTORY_DENY = frozenset(
 _MB = 1024.0 * 1024.0
 _GB = 1024.0**3
 DEFAULT_DISK_PATHS: tuple[str, ...] = ("/", "/home")
+
+
+class WorkerSnapshotCounts(TypedDict, total=False):
+    workers_busy: int | None
+    workers_throttled: int | None
+    workers_idle: int | None
+    shepherd_active: int | None
+    ready_backlog: int | None
+    draft_hold_count: int | None
 
 
 @functools.lru_cache(maxsize=64)
@@ -93,16 +102,16 @@ def _labels(issue: dict[str, Any]) -> set[str]:
     return {x for x in raw if isinstance(x, str)}
 
 
-def _is_factory_ready(issue: dict[str, Any]) -> bool:
-    if issue.get("status") != "open":
-        return False
-    if issue.get("assignee"):
-        return False
+def _is_factory_work(issue: dict[str, Any]) -> bool:
     issue_type = issue.get("issue_type")
     if not isinstance(issue_type, str) or issue_type not in {"task", "bug"}:
         return False
     labels = _labels(issue)
     return bool(labels & _FACTORY_ALLOW) and not (labels & _FACTORY_DENY)
+
+
+def _is_factory_ready(issue: dict[str, Any]) -> bool:
+    return issue.get("status") == "open" and not issue.get("assignee") and _is_factory_work(issue)
 
 
 def _beads_unavailable(error: str) -> BeadsBacklog:
@@ -460,7 +469,7 @@ class CgroupTelemetrySampler:
             "swap_used": swap_cur,
         }
 
-    def sample(self) -> SystemTelemetry:
+    def sample(self, **worker_counts: Unpack[WorkerSnapshotCounts]) -> SystemTelemetry:
         try:
             with self._lock:
                 quota, cpu_pct, nr_thr, thr_us, has_usage = self._cpu()
@@ -476,7 +485,9 @@ class CgroupTelemetrySampler:
                 disk_warn_free_gb=self._warn_free,
                 shared_mounts=shared_mounts,
             )
-            if not (have_mem or have_cpu or disks):
+            if not (
+                have_mem or have_cpu or disks or any(v is not None for v in worker_counts.values())
+            ):
                 return SystemTelemetry(
                     available=False, checked_utc=utc_now(), error="no cgroup or meminfo metrics"
                 )
@@ -496,7 +507,7 @@ class CgroupTelemetrySampler:
                 checked_utc=utc_now(),
             )
             history = self._history.record(
-                cpu_pct, result.mem_pct, result.swap_pct, _max_disk_pct(disks)
+                cpu_pct, result.mem_pct, result.swap_pct, _max_disk_pct(disks), **worker_counts
             )
             result = dataclasses.replace(
                 result,
@@ -590,6 +601,7 @@ class TelemetryHistory:
         mem_pct: float | None,
         swap_pct: float | None,
         disk_used_pct: float | None,
+        **worker_counts: Unpack[WorkerSnapshotCounts],
     ) -> tuple[TelemetrySample, ...]:
         """Append a sample unless the minimum interval has not elapsed; return history."""
         with self._lock:
@@ -603,6 +615,7 @@ class TelemetryHistory:
                         mem_pct=mem_pct,
                         swap_pct=swap_pct,
                         disk_used_pct=disk_used_pct,
+                        **worker_counts,
                     )
                 )
             return tuple(self._buf)
@@ -745,6 +758,7 @@ class TelemetryService:
         opener: Callable[..., Any] | None = None,
         sampler: CgroupTelemetrySampler | None = None,
         clock: Callable[[], float] | None = None,
+        worker_counts: Callable[[], WorkerSnapshotCounts] | None = None,
     ) -> None:
         self._repo_dir = repo_dir
         self._beads_dir = beads_dir
@@ -755,6 +769,7 @@ class TelemetryService:
         self._runner = runner
         self._opener = opener
         self._clock = clock or time.monotonic
+        self._worker_counts = worker_counts
         self._sampler = sampler or CgroupTelemetrySampler(
             clock=self._clock, workspace_disk_path=str(repo_dir.absolute())
         )
@@ -778,7 +793,10 @@ class TelemetryService:
         return value
 
     def get_system_telemetry(self) -> SystemTelemetry:
-        return self._sampler.sample()
+        """Sample workspace resources with the latest counts when a provider is configured."""
+        if self._worker_counts is None:
+            return self._sampler.sample()
+        return self._sampler.sample(**self._worker_counts())
 
     def warm_prime(
         self,
