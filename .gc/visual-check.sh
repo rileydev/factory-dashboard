@@ -210,6 +210,33 @@ SNAPSHOT = {
         "has_external_blocker": True, "has_needs_owner": True,
         "mergify_state": "none", "ci_state": "passed", "updated_at": now,
     }],
+    "host": {
+        "available": True, "hostname": "personal-coder", "cpu_pct": 18.4,
+        "mem_used_mb": 6144.0, "mem_limit_mb": 32768.0, "mem_pct": 18.75, "swap_pct": 2.1,
+        "disks": [{"mount": "/", "used_gb": 48.2, "free_gb": 142.8, "total_gb": 191.0, "used_pct": 25.2, "low_disk": False}],
+        "disk_pressure": False,
+        "history": [
+            {"ts_utc": now, "cpu_pct": 14.0, "mem_pct": 18.0, "swap_pct": 2.0, "disk_used_pct": 25.1},
+            {"ts_utc": now, "cpu_pct": 18.4, "mem_pct": 18.75, "swap_pct": 2.1, "disk_used_pct": 25.2},
+        ],
+        "checked_utc": now, "error": "",
+    },
+    "analytics": {
+        "schema_version": "factory-dashboard.fleet-analytics.v1", "generated_utc": now,
+        "projects": [
+            {"slug": "factory-dashboard", "repo_slug": "rileydev/factory-dashboard", "total_tasks": 8, "merged_tasks": 8, "total_wall_s": 5400.0, "raw_cost_usd": 42.10, "attributed_cost_usd": 36.65, "litellm_spend_usd": 36.65, "cost_per_merged_task_usd": 4.58},
+            {"slug": "countyzoning", "repo_slug": "rileydev/countyzoning", "total_tasks": 12, "merged_tasks": 10, "total_wall_s": 7200.0, "raw_cost_usd": 49.00, "attributed_cost_usd": 41.40, "litellm_spend_usd": 41.40, "cost_per_merged_task_usd": 4.14},
+        ],
+        "tasks": [
+            {"bead_id": "fd-102", "title": "Analytics engine", "live_status": "closed", "epic_id": "fd-bhg", "epic_title": "v0.3.0 Analytics", "lane": "thorough", "attempts": 2, "merged": True, "first_try_merged": False, "total_wall_s": 720.0, "raw_cost_usd": 4.30, "attributed_cost_usd": 3.80, "pr_url": "https://github.com/rileydev/factory-dashboard/pull/102", "merge_sha": "def5678", "first_ts_utc": now, "last_ts_utc": now, "runs": [], "project_slug": "factory-dashboard"},
+        ],
+        "epics": [
+            {"epic_id": "fd-bhg", "title": "v0.3.0 Analytics", "status": "in_progress", "total_tasks": 7, "merged_tasks": 4, "total_attempts": 11, "total_wall_s": 3600.0, "raw_cost_usd": 18.50, "attributed_cost_usd": 15.20, "cost_per_merged_task_usd": 3.80, "project_slug": "factory-dashboard"},
+        ],
+        "hourly": [{"bucket": now[:13] + ":00Z", "runs": 4, "merged_runs": 3, "wall_s": 1400.0, "raw_cost_usd": 8.40, "attributed_cost_usd": 6.90}],
+        "daily": [{"bucket": now[:10], "runs": 14, "merged_runs": 10, "wall_s": 5400.0, "raw_cost_usd": 36.65, "attributed_cost_usd": 31.20}],
+        "monthly": [{"bucket": now[:7], "runs": 40, "merged_runs": 28, "wall_s": 18200.0, "raw_cost_usd": 91.10, "attributed_cost_usd": 78.05}],
+    },
     "workspaces": [
         {
             "slug": "factory-dashboard", "owner": "harold", "workspace_name": "factory-dashboard",
@@ -274,6 +301,10 @@ class H(http.server.BaseHTTPRequestHandler):
                 self._send(200, ct, f.read_bytes())
             else:
                 self._send(404, "text/plain", b"not found")
+        elif path == "/api/fleet/analytics":
+            self._send(200, "application/json", json.dumps(SNAPSHOT["analytics"]).encode())
+        elif path == "/api/fleet/analytics.csv":
+            self._send(200, "text/csv; charset=utf-8", b"slug,repo_slug,total_tasks,merged_tasks\nfactory-dashboard,rileydev/factory-dashboard,8,8\n")
         elif path in ("/api/fleet/snapshot", "/api/fleet/overview"):
             self._send(200, "application/json", json.dumps(SNAPSHOT).encode())
         elif path.endswith("/reviews"):
