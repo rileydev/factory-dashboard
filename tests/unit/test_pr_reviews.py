@@ -118,6 +118,36 @@ def test_header_markers_not_counted(tmp_path: Path) -> None:
     assert a.summary.p0_count == 0
 
 
+@pytest.mark.parametrize("verdict", ["APPROVE", "REQUEST_CHANGES"])
+def test_v43_review_header(tmp_path: Path, verdict: str) -> None:
+    timestamp = "2026-12-15T10:00:00Z"
+    body = "- Verdict: APPROVE\n[P0] a\n[P1] b\n[P2] c"
+    _write(
+        tmp_path,
+        "fd-03",
+        "round-12-chair2-opus.md",
+        f"# R_lean fd-03 r12 chair2-opus ({timestamp}) {verdict}\n\n{body}\n",
+    )
+
+    (artifact,) = read_bead_reviews(tmp_path, "fd-03")
+    summary = artifact.summary
+    assert (summary.bead_id, summary.round_num, summary.chair) == ("fd-03", 12, "chair2-opus")
+    assert (summary.verdict, summary.ts_utc) == (verdict, timestamp)
+    assert (summary.p0_count, summary.p1_count, summary.p2_count) == (1, 1, 1)
+    assert artifact.body_md == body
+    assert list_review_summaries(tmp_path) == {"fd-03": (summary,)}
+
+
+def test_v43_review_header_in_body_is_not_metadata(tmp_path: Path) -> None:
+    header = "# R_lean b1 r1 chair1-astra (2026-12-15T10:00:00Z) APPROVE"
+    _write(tmp_path, "b1", "round-1-chair1-astra.md", f"# Review\n\n{header}\n")
+
+    (artifact,) = read_bead_reviews(tmp_path, "b1")
+
+    assert artifact.summary.verdict == artifact.summary.ts_utc == ""
+    assert artifact.body_md == header
+
+
 def test_symlink_file_refused(tmp_path: Path) -> None:
     real = tmp_path / "real.md"
     real.write_text(_review())
@@ -182,6 +212,19 @@ def test_fetch_default_runner(monkeypatch: pytest.MonkeyPatch) -> None:
     r = FakeRunner([_pr(1, "a")])
     monkeypatch.setattr(subprocess, "run", r)
     assert len(fetch_open_factory_prs("o/r")) == 1
+
+
+def test_created_at_is_requested_and_retained_in_feed(tmp_path: Path) -> None:
+    created = "2026-12-14T09:30:00Z"
+    runner = FakeRunner([_pr(1, "a", createdAt=created), _pr(2, "b"), _pr(3, "c", createdAt=None)])
+    service = PRReviewsService(tmp_path, "o/r", runner=runner)
+
+    snapshot = service.get_snapshot()
+
+    (cmd,) = runner.calls
+    assert "createdAt" in cmd[cmd.index("--json") + 1].split(",")
+    assert [pr.created_at for pr in snapshot.prs] == [created, "", ""]
+    assert snapshot.to_dict()["prs"][0]["created_at"] == created
 
 
 def _chk(**kw: Any) -> dict[str, Any]:

@@ -27,6 +27,10 @@ BEAD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _REVIEW_FILE_RE = re.compile(r"^round-(\d+)-([A-Za-z0-9][A-Za-z0-9_.-]*)\.md$")
 _TIMESTAMP_RE = re.compile(r"^-\s*Timestamp:\s*(\S.*?)\s*$", re.IGNORECASE)
 _VERDICT_RE = re.compile(r"^-\s*Verdict:\s*(APPROVE|REQUEST_CHANGES)\b", re.IGNORECASE)
+_REVIEW_HEADER_RE = re.compile(
+    r"#\s+R_lean\s+\S+\s+r[0-9]+\s+\S+\s+\((\S+)\)\s+(APPROVE|REQUEST_CHANGES)\s*",
+    re.IGNORECASE,
+)
 _P_RES = {level: re.compile(rf"\[{level}\]", re.IGNORECASE) for level in ("P0", "P1", "P2")}
 
 _FAILED = frozenset({"failed", "failure", "timed_out", "cancelled", "error", "action_required"})
@@ -35,7 +39,7 @@ _PASSED = frozenset({"passed", "success", "neutral", "skipped"})
 
 _GH_FIELDS = (
     "number,title,url,headRefName,headRefOid,isDraft,labels,"
-    "statusCheckRollup,mergeStateStatus,updatedAt"
+    "statusCheckRollup,mergeStateStatus,updatedAt,createdAt"
 )
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]
@@ -101,24 +105,28 @@ def _parse_review(
     bead_id: str, filename: str, text: str, round_num: int, chair: str
 ) -> ReviewArtifact:
     lines = text.splitlines()
-    ts = ""
-    verdict = ""
-    body_start = len(lines)
-    for i, line in enumerate(lines):
-        if not line.strip():
-            body_start = i + 1
-            break
-        if m := _TIMESTAMP_RE.match(line):
-            ts = m.group(1)
-        elif m := _VERDICT_RE.match(line):
-            verdict = m.group(1).upper()
+    if lines and (m := _REVIEW_HEADER_RE.fullmatch(lines[0])):
+        ts, verdict = m.groups()
+        body_start = 2 if len(lines) > 1 and not lines[1].strip() else 1
+    else:
+        ts = ""
+        verdict = ""
+        body_start = len(lines)
+        for i, line in enumerate(lines):
+            if not line.strip():
+                body_start = i + 1
+                break
+            if m := _TIMESTAMP_RE.match(line):
+                ts = m.group(1)
+            elif m := _VERDICT_RE.match(line):
+                verdict = m.group(1)
     body = "\n".join(lines[body_start:])
     counts = {k: len(rx.findall(body)) for k, rx in _P_RES.items()}
     summary = ReviewSummary(
         bead_id=bead_id,
         round_num=round_num,
         chair=chair,
-        verdict=verdict,
+        verdict=verdict.upper(),
         ts_utc=ts,
         p0_count=counts["P0"],
         p1_count=counts["P1"],
@@ -288,6 +296,7 @@ def fetch_open_factory_prs(
                 has_external_blocker="external-blocker" in labels,
                 has_needs_owner="needs-owner" in labels,
                 updated_at=str(d.get("updatedAt") or ""),
+                created_at=str(d.get("createdAt") or ""),
             )
         )
     prs.sort(key=lambda p: p.number)
