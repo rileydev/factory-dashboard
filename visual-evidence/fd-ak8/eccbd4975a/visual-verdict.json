@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "verdict": "PASS",
+  "deterministic_ok": true,
+  "vlm_verdict": "PASS",
+  "model": "gpt-6.2-astra",
+  "bead_id": "fd-ak8",
+  "ts_utc": "2026-12-16T23:35:41Z",
+  "totals": {
+    "captures": 4,
+    "console_errors": 0,
+    "page_errors": 0,
+    "axe_blocking": 0,
+    "axe_warnings": 0
+  },
+  "captures": [
+    {
+      "index": 1,
+      "route": "/",
+      "viewport": "1440x900",
+      "label": "Desktop",
+      "file": "desktop.png",
+      "sha256": "04cb3e1b74e7192577d19df324ca1f92d777a273dea6f9aa22f80fcaf76ffcfd",
+      "size_bytes": 285550,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    },
+    {
+      "index": 2,
+      "route": "/",
+      "viewport": "390x844",
+      "label": "Mobile",
+      "file": "mobile.png",
+      "sha256": "e446a8171cc2d6cedd4e128329e20df538c8a0e18818da562e11e02004dfe34a",
+      "size_bytes": 329144,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    },
+    {
+      "index": 3,
+      "route": "/fleet",
+      "viewport": "1440x900",
+      "label": "Fleet Desktop",
+      "file": "fleet-desktop.png",
+      "sha256": "c2be0ca15cff4b713c4e257e0aeb33bf76341094ae440f03be0ebcef989676a6",
+      "size_bytes": 134329,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    },
+    {
+      "index": 4,
+      "route": "/fleet",
+      "viewport": "390x844",
+      "label": "Fleet Mobile",
+      "file": "fleet-mobile.png",
+      "sha256": "9797dd7bd124c06d09110ec2d46d9054320266c8ac5518b3da017ba236c08d6a",
+      "size_bytes": 164060,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    }
+  ],
+  "defects": [],
+  "summary": "The workspace and fleet dashboards render cleanly at both viewport sizes, with no visible clipping, overlap, or error screens. All four captures show an Outcomes button, but none shows the scorecard or tabs after opening it.",
+  "summary_md": "### Visual Judge Verdict: **PASS**\n- **Deterministic:** `PASS` | **VLM (`gpt-6.2-astra`):** `PASS` | **Captures:** `4` (console: `0`, page: `0`, axe-blocking: `0`, axe-warnings: `0`)\n- **Summary:** The workspace and fleet dashboards render cleanly at both viewport sizes, with no visible clipping, overlap, or error screens. All four captures show an Outcomes button, but none shows the scorecard or tabs after opening it."
+}
