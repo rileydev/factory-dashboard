@@ -305,17 +305,19 @@ class PRReviewsService:
         branch_prefix: str = "hta/gc",
         advisory_status_contexts: tuple[str, ...] = ("vercel",),
         cache_ttl_s: float = 15.0,
+        slug_provider: Callable[[], str | None] | None = None,
         runner: Runner | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
         self._state_dir = state_dir
         self._repo_slug = repo_slug
+        self._slug_provider = slug_provider
         self._branch_prefix = branch_prefix
         self._advisory = advisory_status_contexts
         self._ttl = cache_ttl_s
         self._runner = runner
         self._clock = clock or time.monotonic
-        self._cache: tuple[float, tuple[FactoryPR, ...]] | None = None
+        self._cache: tuple[float, str, tuple[FactoryPR, ...]] | None = None
 
     def list_reviews(self) -> dict[str, tuple[ReviewSummary, ...]]:
         return list_review_summaries(self._state_dir)
@@ -323,16 +325,17 @@ class PRReviewsService:
     def get_bead_reviews(self, bead_id: str) -> tuple[ReviewArtifact, ...]:
         return read_bead_reviews(self._state_dir, bead_id)
 
-    def _prs(self) -> tuple[FactoryPR, ...]:
-        if self._cache is not None and self._clock() - self._cache[0] < self._ttl:
-            return self._cache[1]
+    def _prs(self, slug: str) -> tuple[FactoryPR, ...]:
+        cache = self._cache
+        if cache is not None and cache[1] == slug and self._clock() - cache[0] < self._ttl:
+            return cache[2]
         prs = fetch_open_factory_prs(
-            self._repo_slug,
+            slug,
             self._branch_prefix,
             advisory_status_contexts=self._advisory,
             runner=self._runner,
         )
-        self._cache = (self._clock(), prs)
+        self._cache = (self._clock(), slug, prs)
         return prs
 
     def get_snapshot(self, drain: DrainSnapshot | None = None) -> PRFeedSnapshot:
@@ -341,7 +344,10 @@ class PRReviewsService:
             index = list_review_summaries(self._state_dir)
         except Exception:  # noqa: BLE001
             index = {}
-        if not self._repo_slug:
+        slug = self._repo_slug
+        if not slug and self._slug_provider is not None:
+            slug = self._slug_provider() or ""
+        if not slug:
             return PRFeedSnapshot(
                 available=False,
                 repo_slug="",
@@ -350,11 +356,11 @@ class PRReviewsService:
                 error="repo_slug not configured",
             )
         try:
-            prs = self._prs()
+            prs = self._prs(slug)
         except Exception as exc:  # noqa: BLE001
             return PRFeedSnapshot(
                 available=False,
-                repo_slug=self._repo_slug,
+                repo_slug=slug,
                 review_index=index,
                 checked_utc=utc_now(),
                 error=str(exc),
@@ -363,15 +369,15 @@ class PRReviewsService:
         shepherd_by_bead = {}
         polish_by_key: dict[str, DraftPolishEntry] = {}
         if drain is not None:
-            if drain.repo_slug in ("", self._repo_slug):
+            if drain.repo_slug in ("", slug):
                 shepherd_by_pr = {s.pr_number: s for s in drain.active_shepherd_prs}
                 shepherd_by_bead = {s.bead_id: s for s in drain.active_shepherd_prs}
             polish_by_key = {p.key: p for p in drain.draft_polish}
         joined: list[FactoryPR] = []
         for pr in prs:
             sh = shepherd_by_pr.get(pr.number) or shepherd_by_bead.get(pr.bead_id)
-            pol = polish_by_key.get(f"{self._repo_slug}#{pr.number}")
-            if pol is None and drain is not None and drain.repo_slug == self._repo_slug:
+            pol = polish_by_key.get(f"{slug}#{pr.number}")
+            if pol is None and drain is not None and drain.repo_slug == slug:
                 legacy = polish_by_key.get(str(pr.number))
                 if legacy is not None and legacy.bead_id == pr.bead_id:
                     pol = legacy
@@ -388,7 +394,7 @@ class PRReviewsService:
             )
         return PRFeedSnapshot(
             available=True,
-            repo_slug=self._repo_slug,
+            repo_slug=slug,
             prs=tuple(joined),
             review_index=index,
             checked_utc=utc_now(),

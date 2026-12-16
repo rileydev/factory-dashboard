@@ -443,3 +443,47 @@ def test_failure_not_cached(tmp_path: Path) -> None:
     svc.get_snapshot()
     svc.get_snapshot()
     assert len(r.calls) == 2
+
+
+def _drain(slug: str) -> DrainSnapshot:
+    return DrainSnapshot(state="running", repo_slug=slug)
+
+
+def test_slug_provider_is_resolved_once_per_snapshot(tmp_path: Path) -> None:
+    r = FakeRunner([_pr(1, "a")])
+    slugs = iter(("o/provided", "o/next"))
+    svc = PRReviewsService(tmp_path, "", slug_provider=slugs.__next__, runner=r)
+    snap = svc.get_snapshot(_drain("o/drain"))
+    assert snap.available and snap.repo_slug == "o/provided"
+    assert "o/provided" in r.calls[0]
+    assert svc.get_snapshot().repo_slug == "o/next"
+
+
+def test_explicit_slug_skips_provider(tmp_path: Path) -> None:
+    r = FakeRunner([_pr(1, "a")])
+
+    def slug_provider() -> str:
+        pytest.fail("the explicit slug should bypass the provider")
+
+    svc = PRReviewsService(tmp_path, "o/explicit", slug_provider=slug_provider, runner=r)
+    snap = svc.get_snapshot(_drain("o/drain"))
+    assert snap.repo_slug == "o/explicit"
+    assert "o/explicit" in r.calls[0]
+
+
+@pytest.mark.parametrize("drain_slug", ["", "o/drain"])
+def test_empty_slug_without_provider_errors(tmp_path: Path, drain_slug: str) -> None:
+    r = FakeRunner([])
+    snap = PRReviewsService(tmp_path, "", runner=r).get_snapshot(_drain(drain_slug))
+    assert not snap.available and snap.error == "repo_slug not configured" and not r.calls
+
+
+def test_cache_is_keyed_by_slug(tmp_path: Path) -> None:
+    r = FakeRunner([_pr(1, "a")])
+    slugs = iter(("o/a", "o/a", "o/b"))
+    svc = PRReviewsService(tmp_path, "", slug_provider=slugs.__next__, runner=r, clock=lambda: 0.0)
+    svc.get_snapshot()
+    svc.get_snapshot()
+    assert len(r.calls) == 1
+    snap = svc.get_snapshot()
+    assert len(r.calls) == 2 and snap.repo_slug == "o/b" and "o/b" in r.calls[1]

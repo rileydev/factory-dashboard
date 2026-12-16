@@ -10,6 +10,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from http.client import HTTPConnection, HTTPResponse
@@ -18,6 +19,7 @@ from pathlib import Path
 import pytest
 
 from factory_dashboard import __version__
+from factory_dashboard import pr_reviews as pr_reviews_module
 from factory_dashboard import server as server_module
 from factory_dashboard.log_stream import SSE_KEEPALIVE
 from factory_dashboard.models import (
@@ -26,6 +28,7 @@ from factory_dashboard.models import (
     BudgetSnapshot,
     DashboardConfig,
     DrainSnapshot,
+    ReviewSummary,
     SystemTelemetry,
     utc_now,
 )
@@ -678,3 +681,132 @@ def test_rejects_other_methods(httpd: FactoryDashboardServer, method: str) -> No
     )
     assert response.getheader("Allow") == _ALLOW
     _assert_problem(response, body, 405, "method_not_allowed")
+
+
+def _write_drain(config: DashboardConfig, slug: str) -> None:
+    (config.state_dir / "drain-status.json").write_text(
+        json.dumps({"state": "running", "updated_utc": utc_now(), "repo_slug": slug}),
+        encoding="utf-8",
+    )
+
+
+def test_default_app_warm_primes_and_stops_on_shutdown(
+    config: DashboardConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[threading.Event | None] = []
+
+    def fake_warm(
+        self: TelemetryService, *, delay_s: float = 0.25, stop_event: threading.Event | None = None
+    ) -> None:
+        calls.append(stop_event)
+
+    monkeypatch.setattr(TelemetryService, "warm_prime", fake_warm)
+    default_app = DashboardApp(config)
+    assert calls == [default_app.shutdown_event]
+    default_app._stop_streams()
+    assert calls[0] is not None and calls[0].is_set()
+    DashboardApp(config, telemetry_service=_TelemetrySource(config.repo_dir))
+    assert len(calls) == 1
+
+
+def _offline_app(cfg: DashboardConfig) -> DashboardApp:
+    return DashboardApp(
+        cfg,
+        pr_service=PRReviewsService(cfg.state_dir, cfg.repo_slug, runner=_pr_runner),
+        telemetry_service=_TelemetrySource(cfg.repo_dir),
+    )
+
+
+def test_workspace_identity_fallbacks(config: DashboardConfig) -> None:
+    cfg = replace(
+        config,
+        workspace_name="",
+        workspace_owner="",
+        base_path="/@alice/ws.main/apps/factory-dashboard",
+    )
+    ws = _offline_app(cfg).build_snapshot()
+    assert (ws.workspace.owner, ws.workspace.workspace_name) == ("alice", "ws")
+    cfg = replace(cfg, base_path="/configured")
+    ws = _offline_app(cfg).build_snapshot()
+    assert ws.workspace.owner == ""
+    assert ws.workspace.workspace_name == socket.gethostname()
+
+
+def _slug_app(
+    config: DashboardConfig, slug: str, calls: list[list[str]], monkeypatch: pytest.MonkeyPatch
+) -> DashboardApp:
+    cfg = replace(config, repo_slug=slug)
+
+    def runner(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        return _pr_runner(cmd, **kw)
+
+    monkeypatch.setattr(pr_reviews_module.subprocess, "run", runner)
+    return DashboardApp(cfg, telemetry_service=_TelemetrySource(cfg.repo_dir))
+
+
+def test_pr_service_uses_latest_drain_slug(
+    config: DashboardConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_drain(config, "o/from-drain")
+    calls: list[list[str]] = []
+    app = _slug_app(config, "", calls, monkeypatch)
+    assert app.pr_service.get_snapshot().error == "repo_slug not configured"
+    snap = app.build_snapshot()
+    assert snap.workspace.repo_slug == "o/from-drain"
+    assert snap.prs.repo_slug == "o/from-drain" and snap.prs.available
+    assert "o/from-drain" in calls[0]
+    prs = app.pr_service.get_snapshot()
+    assert prs.available and prs.repo_slug == "o/from-drain" and len(calls) == 1
+
+    (config.state_dir / "drain-status.json").unlink()
+    assert app.build_snapshot().prs.error == "repo_slug not configured"
+    assert app.pr_service.get_snapshot().error == "repo_slug not configured"
+    assert len(calls) == 1
+
+
+def test_config_slug_wins_over_drain(
+    config: DashboardConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_drain(config, "o/from-drain")
+    calls: list[list[str]] = []
+    snap = _slug_app(config, "o/explicit", calls, monkeypatch).build_snapshot()
+    assert snap.workspace.repo_slug == "o/explicit"
+    assert snap.prs.repo_slug == "o/explicit"
+    assert "o/explicit" in calls[0]
+
+
+def test_error_when_config_and_drain_slug_empty(
+    config: DashboardConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_drain(config, "")
+    calls: list[list[str]] = []
+    snap = _slug_app(config, "", calls, monkeypatch).build_snapshot()
+    assert not snap.prs.available and snap.prs.error == "repo_slug not configured" and not calls
+
+
+def test_overlapping_snapshots_use_their_own_drain_slug(
+    config: DashboardConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reviews_started = threading.Event()
+    resume_reviews = threading.Event()
+
+    def read_reviews(state_dir: Path) -> dict[str, tuple[ReviewSummary, ...]]:
+        if threading.current_thread() is not threading.main_thread():
+            reviews_started.set()
+            assert resume_reviews.wait(5)
+        return {}
+
+    monkeypatch.setattr(pr_reviews_module, "list_review_summaries", read_reviews)
+    app = _slug_app(config, "", [], monkeypatch)
+    _write_drain(config, "o/first")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(app.build_snapshot)
+        try:
+            assert reviews_started.wait(5)
+            _write_drain(config, "o/second")
+            assert app.build_snapshot().prs.repo_slug == "o/second"
+        finally:
+            resume_reviews.set()
+        assert first.result(timeout=5).prs.repo_slug == "o/first"
+    assert app.pr_service.get_snapshot().repo_slug == "o/second"
