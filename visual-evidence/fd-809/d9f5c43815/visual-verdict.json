@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "verdict": "FAIL",
+  "deterministic_ok": true,
+  "vlm_verdict": "FAIL",
+  "model": "gpt-6.2-astra",
+  "bead_id": "fd-809",
+  "ts_utc": "2026-12-16T04:34:42Z",
+  "totals": {
+    "captures": 2,
+    "console_errors": 0,
+    "page_errors": 0,
+    "axe_blocking": 0,
+    "axe_warnings": 0
+  },
+  "captures": [
+    {
+      "index": 1,
+      "route": "/",
+      "viewport": "1440x900",
+      "label": "Desktop",
+      "file": "desktop.png",
+      "sha256": "86d3f5ab07f22994afbd5b109ff067def2276fe3c16ce4053e77f5d788d93067",
+      "size_bytes": 196959,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    },
+    {
+      "index": 2,
+      "route": "/",
+      "viewport": "390x844",
+      "label": "Mobile",
+      "file": "mobile.png",
+      "sha256": "b86a39dd05f4e3f05074097693d1bea70b798d680d39dda4f49922a7fafd415c",
+      "size_bytes": 237406,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    }
+  ],
+  "defects": [
+    {
+      "viewport": "1440x900 and 390x844",
+      "route": "/",
+      "severity": "P1",
+      "source": "vlm",
+      "summary": "The captured page shows worker and drain metrics for one repository instead of fleet-wide KPIs, per-factory cards, and Logs, Reviews, and Snapshot controls.",
+      "fix_hint": "Capture the entry point that serves fleet.html at both viewport sizes. Confirm the fleet header, aggregate KPIs, and workspace cards are visible before taking the screenshots; leave the existing root dashboard unchanged."
+    }
+  ],
+  "summary": "Both captures show the single-factory dashboard at `/`, not Fleet Mission Control. The layouts show no obvious clipping or crash, but neither capture verifies the required fleet UI.",
+  "summary_md": "### Visual Judge Verdict: **FAIL**\n- **Deterministic:** `PASS` | **VLM (`gpt-6.2-astra`):** `FAIL` | **Captures:** `2` (console: `0`, page: `0`, axe-blocking: `0`, axe-warnings: `0`)\n- **Summary:** Both captures show the single-factory dashboard at `/`, not Fleet Mission Control. The layouts show no obvious clipping or crash, but neither capture verifies the required fleet UI.\n- `[P1/vlm]` `/` (`1440x900 and 390x844`): The captured page shows worker and drain metrics for one repository instead of fleet-wide KPIs, per-factory cards, and Logs, Reviews, and Snapshot controls. — *Fix:* Capture the entry point that serves fleet.html at both viewport sizes. Confirm the fleet header, aggregate KPIs, and workspace cards are visible before taking the screenshots; leave the existing root dashboard unchanged."
+}
