@@ -9,7 +9,13 @@ fi
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 
-REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [ -d "$PWD/src/factory_dashboard" ]; then
+  REPO_DIR="$PWD"
+elif git rev-parse --show-toplevel >/dev/null 2>&1; then
+  REPO_DIR="$(git rev-parse --show-toplevel)"
+else
+  REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+fi
 PW_MODULES="${GC_VISUAL_NODE_MODULES:-}"
 if [ -z "$PW_MODULES" ] || [ ! -d "$PW_MODULES/playwright" ]; then
   for cand in /home/dev/.local/share/gc-visual-pw/node_modules "$HOME/.local/share/gc-visual-pw/node_modules"; do
