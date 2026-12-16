@@ -1,0 +1,495 @@
+"""Read-only HTTP API and Server-Sent Events for the factory dashboard."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import mimetypes
+import os
+import socket
+import stat
+import threading
+from collections.abc import Iterator
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import cast
+from urllib.parse import parse_qs, quote, unquote
+
+from factory_dashboard import __version__
+from factory_dashboard.drain_reader import read_drain_snapshot
+from factory_dashboard.log_stream import (
+    _NOT_FOUND,
+    SSE_KEEPALIVE,
+    _open_log,
+    _parse_filtered,
+    format_sse_event,
+    read_log_delta,
+    read_log_tail,
+)
+from factory_dashboard.models import (
+    SNAPSHOT_SCHEMA_VERSION,
+    BeadsBacklog,
+    BudgetSnapshot,
+    DashboardConfig,
+    DrainSnapshot,
+    FleetSnapshot,
+    LogEntry,
+    PRFeedSnapshot,
+    SystemTelemetry,
+    WorkspaceIdentity,
+    utc_now,
+)
+from factory_dashboard.pr_reviews import PRReviewsService, validate_bead_id
+from factory_dashboard.security import (
+    SECURITY_HEADERS,
+    build_security_policy,
+    resolve_base_path,
+    rewrite_location_header,
+    validate_host_headers,
+)
+from factory_dashboard.telemetry import TelemetryService
+
+_ALLOWED_METHODS = ("GET", "HEAD", "OPTIONS")
+_ALLOW = ", ".join(_ALLOWED_METHODS)
+_LOG_TAIL_BYTES = 512 * 1024
+_LOG_DELTA_BYTES = 256 * 1024
+_PLACEHOLDER = b"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="color-scheme" content="dark">
+<title>factory-dashboard</title></head><body><h1>factory-dashboard</h1>
+<p><a href="{{BASE_PATH}}/api/snapshot">Fleet snapshot (JSON)</a></p></body></html>"""
+
+
+class _LogStreamReader:
+    """Read complete SSE records and discard oversized records across bounded reads."""
+
+    def __init__(self, state_dir: Path, offset: int | None) -> None:
+        self.offset = offset
+        self._state_dir = state_dir
+        self._discarding = False
+        self._file_id: tuple[int, int] | None = None
+
+    def read(self, lines: int, bead: str, level: str) -> list[LogEntry]:
+        offset = self.offset
+        initial = offset is None
+        discarding = self._discarding
+        try:
+            log, error = _open_log(self._state_dir)
+            if log is None:
+                if initial and error is _NOT_FOUND:
+                    # Records in a log that appears later are live updates.
+                    self.offset = 0
+                return []
+            with log:
+                info = os.fstat(log.fileno())
+                file_id = (info.st_dev, info.st_ino)
+                if offset is None:
+                    offset = max(0, info.st_size - _LOG_TAIL_BYTES)
+                    max_bytes = info.st_size - offset
+                    discarding = offset > 0
+                else:
+                    if not 0 <= offset <= info.st_size or self._file_id not in (None, file_id):
+                        offset = 0
+                        discarding = False
+                    max_bytes = _LOG_DELTA_BYTES
+                log.seek(offset)
+                data = log.read(max_bytes)
+        except OSError:
+            return []
+
+        self._file_id = file_id
+        if discarding:
+            boundary = data.find(b"\n") + 1
+            if not boundary:
+                self.offset = offset + len(data)
+                self._discarding = True
+                return []
+            offset += boundary
+            data = data[boundary:]
+
+        complete_end = data.rfind(b"\n") + 1
+        # A full delta window with no newline is already too long to emit.
+        self._discarding = not initial and not complete_end and len(data) == _LOG_DELTA_BYTES
+        self.offset = offset + (len(data) if self._discarding else complete_end)
+        if not complete_end:
+            return []
+        entries = _parse_filtered(data[:complete_end], bead, level)
+        return entries[-max(1, min(lines, 2000)) :] if initial else entries
+
+
+class DashboardApp:
+    """Own the read-only data sources and shared SSE connection limit."""
+
+    def __init__(
+        self,
+        config: DashboardConfig,
+        pr_service: PRReviewsService | None = None,
+        telemetry_service: TelemetryService | None = None,
+        static_dir: Path | None = None,
+    ) -> None:
+        self.config = config
+        self.policy = build_security_policy(config)
+        self.static_dir = (
+            static_dir if static_dir is not None else Path(__file__).resolve().parent / "static"
+        )
+        self.pr_service = (
+            pr_service
+            if pr_service is not None
+            else PRReviewsService(
+                config.state_dir,
+                config.repo_slug,
+                branch_prefix=config.branch_prefix,
+                advisory_status_contexts=config.advisory_status_contexts,
+                cache_ttl_s=config.pr_cache_ttl_s,
+            )
+        )
+        self.telemetry_service = (
+            telemetry_service
+            if telemetry_service is not None
+            else TelemetryService(
+                config.repo_dir,
+                beads_dir=config.beads_dir,
+                litellm_base_url=os.environ.get("LITELLM_BASE_URL", ""),
+                litellm_api_key=os.environ.get("LITELLM_API_KEY", ""),
+                beads_cache_ttl_s=config.beads_cache_ttl_s,
+                budget_cache_ttl_s=config.budget_cache_ttl_s,
+            )
+        )
+        self.shutdown_event = threading.Event()
+        self._sse_lock = threading.Lock()
+        self._sse_connections: set[socket.socket] = set()
+
+    def _register_stream(self, connection: socket.socket) -> bool:
+        with self._sse_lock:
+            if (
+                self.shutdown_event.is_set()
+                or len(self._sse_connections) >= self.config.max_sse_clients
+            ):
+                return False
+            self._sse_connections.add(connection)
+            return True
+
+    def _unregister_stream(self, connection: socket.socket) -> None:
+        with self._sse_lock:
+            self._sse_connections.remove(connection)
+
+    def _stop_streams(self) -> None:
+        with self._sse_lock:
+            self.shutdown_event.set()
+            for connection in self._sse_connections:
+                try:
+                    # Close the stream even if its thread is inside a collector.
+                    connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    def build_snapshot(self) -> FleetSnapshot:
+        """Collect each section independently and preserve unavailable sections."""
+        config = self.config
+        workspace = WorkspaceIdentity(
+            workspace_id=config.workspace_id,
+            workspace_name=config.workspace_name,
+            owner=config.workspace_owner,
+            hostname=socket.gethostname(),
+            repo_slug=config.repo_slug,
+            state_dir=str(config.state_dir),
+        )
+        # Exception messages from collectors can contain local paths or credentials.
+        try:
+            drain = read_drain_snapshot(config.state_dir)
+        except Exception:
+            drain = DrainSnapshot(state="error", error="Drain state collection failed")
+        try:
+            prs = self.pr_service.get_snapshot(drain)
+        except Exception:
+            prs = PRFeedSnapshot(repo_slug=config.repo_slug, error="PR feed collection failed")
+        try:
+            beads = self.telemetry_service.get_beads_backlog()
+        except Exception:
+            beads = BeadsBacklog(error="Beads backlog collection failed")
+        try:
+            budget = self.telemetry_service.get_budget()
+        except Exception:
+            budget = BudgetSnapshot(error="Budget collection failed")
+        try:
+            telemetry = self.telemetry_service.get_system_telemetry()
+        except Exception:
+            telemetry = SystemTelemetry(error="System telemetry collection failed")
+        return FleetSnapshot(
+            generated_utc=utc_now(),
+            workspace=workspace,
+            drain=drain,
+            prs=prs,
+            beads=beads,
+            budget=budget,
+            telemetry=telemetry,
+        )
+
+    def _read_static(self, name: str) -> bytes | None:
+        if name in ("", ".", "..") or any(char in name for char in ("/", "\\", "\x00")):
+            return None
+        try:
+            # Open relative to a pinned directory and refuse symlinks at open time.
+            directory_fd = os.open(self.static_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+                try:
+                    if stat.S_ISREG(os.fstat(fd).st_mode):
+                        with open(fd, "rb", closefd=False) as stream:
+                            return stream.read()
+                finally:
+                    os.close(fd)
+            finally:
+                os.close(directory_fd)
+        except OSError:
+            return None
+        return None
+
+    def _snapshot_events(self) -> Iterator[bytes]:
+        previous_digest = b""
+        while not self.shutdown_event.is_set():
+            snapshot = self.build_snapshot().to_dict()
+            stable = {name: value for name, value in snapshot.items() if name != "generated_utc"}
+            for name in ("prs", "beads", "budget", "telemetry"):
+                stable[name] = {
+                    key: value for key, value in snapshot[name].items() if key != "checked_utc"
+                }
+            digest = hashlib.sha256(
+                json.dumps(stable, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).digest()
+            if digest != previous_digest:
+                previous_digest = digest
+                yield format_sse_event("snapshot", snapshot)
+            else:
+                yield SSE_KEEPALIVE
+            if self.shutdown_event.wait(self.config.sse_poll_interval_s):
+                return
+
+    def _log_events(self, lines: int, bead: str, level: str, offset: int | None) -> Iterator[bytes]:
+        reader = _LogStreamReader(self.config.state_dir, offset)
+        while not self.shutdown_event.is_set():
+            entries = reader.read(lines, bead, level)
+            if entries:
+                for index, entry in enumerate(entries, start=1):
+                    # Publish the complete-record offset after the last event so
+                    # reconnecting mid-batch can replay the whole batch.
+                    checkpoint = reader.offset if index == len(entries) else None
+                    yield format_sse_event("log", entry.to_dict(), event_id=checkpoint)
+            else:
+                yield SSE_KEEPALIVE
+            if self.shutdown_event.wait(self.config.sse_poll_interval_s):
+                return
+
+
+class FactoryDashboardServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, config: DashboardConfig, app: DashboardApp) -> None:
+        self.app = app
+        super().__init__((config.host, config.port), _DashboardHandler)
+
+    def shutdown(self) -> None:
+        self.app._stop_streams()
+        super().shutdown()
+
+
+def _parse_int(value: str) -> int | None:
+    try:
+        return int(value)
+    except ValueError:
+        return None
+
+
+class _DashboardHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    default_request_version = "HTTP/1.0"
+
+    @property
+    def _app(self) -> DashboardApp:
+        return cast(FactoryDashboardServer, self.server).app
+
+    def handle_expect_100(self) -> bool:
+        # All routes can respond immediately without reading a request body.
+        return True
+
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        # Always close the connection since no handler consumes a request body.
+        self.close_connection = True
+        if self.request_version == "HTTP/0.9":
+            self.request_version = "HTTP/1.0"
+        policy = self._app.policy
+        status, host, detail = validate_host_headers(self.headers.get_all("Host") or [], policy)
+        if status is not None:
+            self._problem(status, host, detail)
+            return False
+        if self.command not in _ALLOWED_METHODS:
+            self._problem(405, "method_not_allowed", "Only read-only methods are supported.")
+            return False
+        self.base_path = resolve_base_path(host, self.headers.get("X-Forwarded-Prefix"), policy)
+        return True
+
+    def end_headers(self) -> None:
+        for name, value in SECURITY_HEADERS.items():
+            self.send_header(name, value)
+        super().end_headers()
+
+    def _start_response(self, status: int) -> None:
+        self.send_response(status)
+        self.send_header("Connection", "close")
+
+    def _send_body(self, status: int, content_type: str, body: bytes) -> None:
+        self._start_response(status)
+        if status == 405:
+            self.send_header("Allow", _ALLOW)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, data: object) -> None:
+        self._send_body(200, "application/json", json.dumps(data).encode("utf-8"))
+
+    def _problem(self, status: int, problem_type: str, detail: str) -> None:
+        body = {
+            "type": problem_type,
+            "title": HTTPStatus(status).phrase,
+            "status": status,
+            "detail": detail,
+        }
+        self._send_body(status, "application/problem+json", json.dumps(body).encode("utf-8"))
+
+    def _not_found(self) -> None:
+        self._problem(404, "not_found", "The requested resource was not found.")
+
+    def do_OPTIONS(self) -> None:
+        self._start_response(204)
+        self.send_header("Allow", _ALLOW)
+        self.end_headers()
+
+    def do_GET(self) -> None:
+        app = self._app
+        path, separator, query = self.path.partition("?")
+        if self.base_path and path == self.base_path:
+            # The bundled page uses relative asset URLs and needs the trailing slash.
+            target = "/" + separator + quote(query, safe="!$&'()*+,;=:@/?%")
+            self._start_response(307)
+            self.send_header("Location", rewrite_location_header(target, self.base_path))
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if self.base_path and path.startswith(self.base_path + "/"):
+            path = path[len(self.base_path) :]
+
+        if path == "/":
+            index = app._read_static("index.html")
+            html = index if index is not None else _PLACEHOLDER
+            self._send_body(
+                200,
+                "text/html; charset=utf-8",
+                html.replace(b"{{BASE_PATH}}", self.base_path.encode()),
+            )
+        elif path.startswith("/static/"):
+            name = unquote(path.removeprefix("/static/"))
+            content = app._read_static(name)
+            if content is None:
+                self._not_found()
+            else:
+                content_type = mimetypes.guess_type(name)[0] or "application/octet-stream"
+                self._send_body(200, content_type, content)
+        elif path == "/api/health":
+            self._json(
+                {"ok": True, "version": __version__, "schema_version": SNAPSHOT_SCHEMA_VERSION}
+            )
+        elif path == "/api/snapshot":
+            self._json(app.build_snapshot().to_dict())
+        elif path == "/api/reviews":
+            index = app.pr_service.list_reviews()
+            self._json(
+                {
+                    bead: [summary.to_dict() for summary in summaries]
+                    for bead, summaries in index.items()
+                }
+            )
+        elif path.startswith("/api/reviews/"):
+            self._bead_reviews(unquote(path.removeprefix("/api/reviews/")))
+        elif path in ("/api/logs", "/api/logs/stream"):
+            self._logs(query, stream=path.endswith("/stream"))
+        elif path == "/api/events":
+            self._serve_events(app._snapshot_events())
+        else:
+            self._not_found()
+
+    do_HEAD = do_GET
+
+    def _bead_reviews(self, bead_id: str) -> None:
+        try:
+            bead_id = validate_bead_id(bead_id)
+        except ValueError:
+            self._problem(400, "invalid_bead_id", "A valid bead ID is required.")
+            return
+        artifacts = self._app.pr_service.get_bead_reviews(bead_id)
+        if artifacts:
+            self._json([artifact.to_dict() for artifact in artifacts])
+        else:
+            self._not_found()
+
+    def _logs(self, query: str, *, stream: bool) -> None:
+        params = parse_qs(query, keep_blank_values=True)
+        lines = _parse_int(params.get("lines", [""])[0])
+        bead = params.get("bead", [""])[0]
+        level = params.get("level", ["ALL"])[0]
+        app = self._app
+        if stream:
+            offset = _parse_int(self.headers.get("Last-Event-ID", ""))
+            self._serve_events(
+                app._log_events(100 if lines is None else lines, bead, level, offset)
+            )
+            return
+        offset = _parse_int(params.get("cursor", [""])[0])
+        state_dir = app.config.state_dir
+        if offset is None:
+            tail = read_log_tail(
+                state_dir, lines=200 if lines is None else lines, bead=bead, level=level
+            )
+        else:
+            tail = read_log_delta(state_dir, offset, bead=bead, level=level)
+        self._json(tail.to_dict())
+
+    def _event_headers(self) -> None:
+        self._start_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+
+    def _serve_events(self, events: Iterator[bytes]) -> None:
+        if self.command == "HEAD":
+            self._event_headers()
+            return
+        app = self._app
+        if not app._register_stream(self.connection):
+            self._problem(503, "sse_unavailable", "No event stream slots are available.")
+            return
+        try:
+            # Bound writes to disconnected or slow clients while keeping frames unbuffered.
+            self.connection.settimeout(1.0)
+            self._event_headers()
+            for frame in events:
+                if app.shutdown_event.is_set():
+                    break
+                self.wfile.write(frame)
+        except OSError:
+            pass  # Client disconnected or stopped reading.
+        finally:
+            app._unregister_stream(self.connection)
+
+
+def create_server(
+    config: DashboardConfig, *, app: DashboardApp | None = None
+) -> FactoryDashboardServer:
+    """Bind a dashboard server to the configured address."""
+    return FactoryDashboardServer(config, app if app is not None else DashboardApp(config))
