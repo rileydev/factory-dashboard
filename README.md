@@ -13,6 +13,12 @@ Read-only, stdlib-only Python 3.12+ live dashboard and Fleet Aggregator snapshot
   4. Unbuffered SSE live `drain.log` stream with severity/bead filtering and byte-offset resume.
   5. Phase-2 Fleet Aggregator JSON contract (`GET /api/snapshot`, `factory-dashboard.snapshot.v1`).
 
+## Cost and wall-clock analytics
+
+The v0.3 analytics engine reads `drain-runs.jsonl` and joins live Beads titles, statuses, and epic or convoy membership when available. It rolls up attempts, wall time, and raw and attributed costs by task, epic, and UTC hour, day, or month. Attribution uses exact per-run cost when recorded and estimates the rest based on how many runs overlapped. Wall time sums attempt durations, including overlapping attempts.
+
+The engine can export task, epic, hourly, daily, and monthly rollups as CSV. See the operator runbook for input limits and redaction behavior. [Operator runbook](docs/RUNBOOK.md#4-analytics-engine)
+
 ## Local Setup & Verification
 
 ```bash
