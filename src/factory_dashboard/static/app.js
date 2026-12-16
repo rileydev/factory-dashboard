@@ -39,6 +39,7 @@
       var tr = el("tr");
       cols.forEach(function (c) {
         var td = el("td"), v = c.render ? c.render(r) : fmt(r[c.key]);
+        if (c.label) { td.setAttribute("data-label", c.label); }
         if (v instanceof Node) { td.appendChild(v); } else { td.textContent = String(v); }
         tr.appendChild(td);
       });
