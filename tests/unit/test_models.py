@@ -490,3 +490,149 @@ def test_v03_old_payload_constructs() -> None:
     # v0.2 payload keys only: new fields must not be required.
     old = FleetWorkspaceSummary(slug="s", spend_usd=1.0, memory_pressure=True)
     assert old.to_dict()["cost_per_merged_task_usd"] is None
+
+
+def test_outcomes_constants_and_config() -> None:
+    from factory_dashboard import models as m
+
+    assert m.OUTCOMES_SCHEMA_VERSION == "factory-outcomes.v1"
+    assert m.DEFAULT_HUMAN_HOURLY_RATE_USD == 150.0
+    assert m.INVESTMENT_LABELS == ("invest:feature", "invest:bug", "invest:debt", "invest:ktlo")
+    cfg = DashboardConfig()
+    assert cfg.human_hourly_rate_usd == 150.0
+    assert cfg.host_monthly_cost_usd == 0.0
+    assert cfg.github_token_file is cfg.outcomes_db_path is None
+    configured = dataclasses.replace(
+        cfg,
+        human_hourly_rate_usd=125.0,
+        host_monthly_cost_usd=100.0,
+        github_token_file=Path("/run/secrets/github"),
+        outcomes_db_path=Path("/var/lib/factory-dashboard/outcomes.sqlite3"),
+    ).to_dict()
+    assert configured["human_hourly_rate_usd"] == 125.0
+    assert configured["host_monthly_cost_usd"] == 100.0
+    assert configured["github_token_file"] == "/run/secrets/github"
+    assert configured["outcomes_db_path"] == "/var/lib/factory-dashboard/outcomes.sqlite3"
+
+
+def test_outcomes_fields_are_additive_to_existing_snapshot_contracts() -> None:
+    from factory_dashboard import models as m
+
+    pr = m.FactoryPR(1, "fd-5h6", "Title", "https://example.com/pr/1", "hta/gc/fd-5h6")
+    sample = m.TelemetrySample("2026-12-16T18:30:00Z", 10.0, 20.0, 30.0, 40.0)
+    dashboard = m.DashboardSnapshot(
+        prs=m.PRFeedSnapshot(prs=(pr,)), telemetry=m.SystemTelemetry(history=(sample,))
+    ).to_dict()
+    assert dashboard["schema_version"] == "factory-dashboard.snapshot.v1"
+    assert "outcomes" not in dashboard
+    assert dashboard["prs"]["prs"][0]["created_at"] == ""
+    history = dashboard["telemetry"]["history"][0]
+    assert [history[key] for key in ("cpu_pct", "mem_pct", "swap_pct", "disk_used_pct")] == [
+        10.0,
+        20.0,
+        30.0,
+        40.0,
+    ]
+    counts = {
+        "workers_busy": 2,
+        "workers_throttled": 0,
+        "workers_idle": 1,
+        "shepherd_active": 1,
+        "ready_backlog": 4,
+        "draft_hold_count": 0,
+    }
+    assert all(history[key] is None for key in counts)
+    populated = dataclasses.replace(sample, **counts)
+    fleet = m.FleetOverviewSnapshot(host=m.HostTelemetrySnapshot(history=(populated,))).to_dict()
+    assert fleet["schema_version"] == "factory-dashboard.fleet.v1"
+    assert "outcomes" not in fleet
+    assert {key: fleet["host"]["history"][0][key] for key in counts} == counts
+
+
+def test_outcomes_dtos_serialize_and_freeze() -> None:
+    from factory_dashboard import models as m
+
+    defaults = m.OutcomesSnapshot()
+    another = m.OutcomesSnapshot()
+    assert defaults.scorecard.autonomy.ladder is not another.scorecard.autonomy.ladder
+    assert (
+        defaults.scorecard.economics.hours_saved_band
+        is not another.scorecard.economics.hours_saved_band
+    )
+    assert defaults.scorecard.speed.bead_lead_p50_s is None
+    assert defaults.scorecard.quality.matured_n == 0
+    assert defaults.config_compliance.a4_gc_optimal is None
+    assert defaults.wave_babysitting.pauses == 0
+
+    scorecard = m.ExecutiveScorecard(
+        speed=m.ScorecardSpeed(bead_lead_p50_s=774, n=21),
+        quality=m.ScorecardQuality(cfr_30d_agent_pct=0.0, matured_n=12),
+        autonomy=m.ScorecardAutonomy(ftar_pct=19.0, ladder={"L0": 4}),
+        economics=m.ScorecardEconomics(hours_saved_band={"p20": 48.0, "p50": 82.5, "p80": 124.0}),
+        investment=m.ScorecardInvestment(unclassified_pct=0.0),
+        capacity=m.ScorecardCapacity(binding_constraint="HUMAN_BANDWIDTH_BOUND"),
+        governance=m.ScorecardGovernance(chair_disagreement_pct=60.4),
+    )
+    stage = m.StageTiming(stage_name="queue_wait", p90_s=240.0, source="coarse")
+    outcome = m.OutcomeRecord(
+        bead_id="fd-5h6",
+        autonomy_level="L0",
+        survived_7d=True,
+        invest_bucket="bug",
+        stage_timings=(m.StageTiming(stage_name="queue_wait", duration_s=240.0),),
+    )
+    convoy = m.ConvoyOutcomeRollup(convoy_id="c1", planned_original=1, shipped_original=1)
+    queue = m.QueueAgingBucket(queue="draft_hold", depth=1, p90_age_s=120.0)
+    insight = m.WasteInsight(monthly_recoverable_usd=30.0, linked_beads=("fd-5h6",))
+    intervention = m.InterventionROI(pack_sha="abc", quality_non_regression_ok=False)
+    compliance = m.ConfigCompliance(a4_gc_optimal=True)
+    babysitting = m.WaveBabysittingStats(pauses=1)
+    snapshot = m.OutcomesSnapshot(
+        scorecard=scorecard,
+        stage_funnel=(stage,),
+        outcomes=(outcome,),
+        convoys=(convoy,),
+        queue_aging=(queue,),
+        insights=(insight,),
+        interventions=(intervention,),
+        config_compliance=compliance,
+        wave_babysitting=babysitting,
+    )
+
+    data = json.loads(json.dumps(snapshot.to_dict()))
+    assert data["schema_version"] == "factory-outcomes.v1"
+    assert data["window_days"] == 30
+    assert data["scorecard"]["autonomy"]["ladder"] == {"L0": 4}
+    assert data["scorecard"]["economics"]["hours_saved_band"]["p80"] == 124.0
+    assert data["stage_funnel"][0]["p90_s"] == 240.0
+    assert data["outcomes"][0]["stage_timings"][0]["duration_s"] == 240.0
+    assert data["outcomes"][0]["survived_7d"] is True
+    assert data["outcomes"][0]["survived_30d"] is None
+    assert data["convoys"][0]["shipped_original"] == 1
+    assert data["queue_aging"][0]["depth"] == 1
+    assert data["insights"][0]["linked_beads"] == ["fd-5h6"]
+    assert data["interventions"][0]["quality_non_regression_ok"] is False
+    assert data["config_compliance"]["a4_gc_optimal"] is True
+    assert data["wave_babysitting"]["pauses"] == 1
+
+    for dto in (
+        snapshot,
+        stage,
+        outcome,
+        convoy,
+        queue,
+        insight,
+        intervention,
+        compliance,
+        babysitting,
+        scorecard,
+        scorecard.speed,
+        scorecard.quality,
+        scorecard.autonomy,
+        scorecard.economics,
+        scorecard.investment,
+        scorecard.capacity,
+        scorecard.governance,
+    ):
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(dto, dataclasses.fields(dto)[0].name, "mutated")

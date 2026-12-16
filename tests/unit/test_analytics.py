@@ -258,7 +258,7 @@ def test_beads_join_and_epics() -> None:
             rec("t-1", "2026-12-16T09:00:00Z", status="draft", cost=1),
             rec("t-1", "2026-12-16T10:00:00Z", status="draft", cost=1, merge_sha="abc"),
             rec("t-2", "2026-12-16T11:00:00Z", status="draft", cost=2, title="T2"),
-            rec("t-9", "2026-12-16T11:30:00Z", status="draft", cost=1, merge_sha="f"),
+            rec("t-9", "2026-12-16T11:30:00Z", status="pass", outcome="merged", merge_sha="f"),
             rec("t-8", "2026-12-16T11:40:00Z", status="draft", cost=1),
             rec("t-3", "2026-12-16T11:45:00Z", cost=1, outcome="merged"),
         ],
@@ -284,6 +284,40 @@ def test_beads_join_and_epics() -> None:
     assert epics["E-1"].cost_per_merged_task_usd == pytest.approx(epics["E-1"].attributed_cost_usd)
     assert epics["C-1"].cost_per_merged_task_usd is None
     assert epics["E-1"].status == "open"
+
+
+@pytest.mark.parametrize(
+    ("run_fields", "close_reason", "expected"),
+    [
+        ({}, "", True),
+        ({}, "Merged via Gas City (https://example.com/pr/1)", True),
+        ({"outcome": "draft", "merge_sha": ""}, "Manually closed after review", False),
+        ({"outcome": "draft"}, "", False),
+        ({"merge_sha": ""}, "", False),
+        ({"merge_sha": "  "}, "", False),
+        ({"is_resume": True}, "", False),
+        ({"human_override": True}, "", False),
+        ({"human_override": False, "promotion_source": "builder"}, "", True),
+        ({"promotion_source": "external"}, "", False),
+        ({"draft_status": "merged_external"}, "", False),
+        ({"docs_sync": "reconciled"}, "", False),
+        ({"failure_reason": "gate_override"}, "", False),
+        ({}, "Merged manually", False),
+        ({}, "Operator gate override", False),
+        ({}, "PR merged manually after review", False),
+    ],
+)
+def test_first_try_requires_unassisted_drain_merge(
+    run_fields: dict[str, object], close_reason: str, expected: bool
+) -> None:
+    index = build_beads_index([{"id": "t-1", "status": "closed", "close_reason": close_reason}])
+    fields = {"outcome": "merged", "merge_sha": "abc", **run_fields}
+    record = rec("t-1", "2026-12-16T09:00:00Z", **fields)
+
+    (task,) = build_analytics([record], index, now=NOW).tasks
+
+    assert task.merged  # Existing rollups count a closed bead even without merge evidence.
+    assert task.first_try_merged is expected
 
 
 def test_buckets() -> None:

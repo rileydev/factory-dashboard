@@ -10,6 +10,9 @@ from typing import Any
 
 SNAPSHOT_SCHEMA_VERSION = "factory-dashboard.snapshot.v1"
 FLEET_SCHEMA_VERSION = "factory-dashboard.fleet.v1"
+OUTCOMES_SCHEMA_VERSION = "factory-outcomes.v1"
+DEFAULT_HUMAN_HOURLY_RATE_USD = 150.0
+INVESTMENT_LABELS = ("invest:feature", "invest:bug", "invest:debt", "invest:ktlo")
 MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
 
 WORKSPACE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
@@ -99,6 +102,10 @@ class DashboardConfig(_Serializable):
     fleet_cache_ttl_s: float = 8.0
     fleet_request_timeout_s: float = 5.0
     fleet_max_workers: int = 8
+    human_hourly_rate_usd: float = DEFAULT_HUMAN_HOURLY_RATE_USD
+    host_monthly_cost_usd: float = 0.0
+    github_token_file: Path | None = None
+    outcomes_db_path: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -268,6 +275,7 @@ class FactoryPR(_Serializable):
     draft_polish_status: str = ""
     reviews: tuple[ReviewSummary, ...] = ()
     updated_at: str = ""
+    created_at: str = ""
 
 
 @dataclass(frozen=True)
@@ -325,6 +333,12 @@ class TelemetrySample(_Serializable):
     mem_pct: float | None = None
     swap_pct: float | None = None
     disk_used_pct: float | None = None
+    workers_busy: int | None = None
+    workers_throttled: int | None = None
+    workers_idle: int | None = None
+    shepherd_active: int | None = None
+    ready_backlog: int | None = None
+    draft_hold_count: int | None = None
 
 
 @dataclass(frozen=True)
@@ -445,6 +459,245 @@ class AnalyticsSnapshot(_Serializable):
     monthly: tuple[TimeBucketMetrics, ...] = ()
     generated_utc: str = ""
     error: str = ""
+
+
+# --- Outcome Intelligence (v0.4) ---
+# Unavailable measurements are None so the scorecard can distinguish them from zero.
+@dataclass(frozen=True)
+class ScorecardSpeed(_Serializable):
+    bead_lead_p50_s: float | None = None
+    bead_lead_p90_s: float | None = None
+    bead_lead_p95_s: float | None = None
+    flow_efficiency_pct: float | None = None
+    dora_releases_30d: int | None = None
+    n: int = 0
+
+
+@dataclass(frozen=True)
+class ScorecardQuality(_Serializable):
+    cfr_30d_agent_pct: float | None = None
+    cfr_30d_human_pct: float | None = None
+    pr_survival_30d_pct: float | None = None
+    line_survival_30d_unplanned_pct: float | None = None
+    draft_bounce_pct: float | None = None
+    matured_n: int = 0
+
+
+@dataclass(frozen=True)
+class ScorecardAutonomy(_Serializable):
+    tar_pct: float | None = None
+    ftar_pct: float | None = None
+    qar_30d_pct: float | None = None
+    hspao: float | None = None
+    spec_clarity_debt_pct: float | None = None
+    manual_line_share_pct: float | None = None
+    gate_relaxed: bool = False
+    ladder: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ScorecardEconomics(_Serializable):
+    c_direct_per_outcome_usd: float | None = None
+    c_direct_per_convoy_usd: float | None = None
+    h_proxy_min_per_outcome: float | None = None
+    c_total_est_per_outcome_usd: float | None = None
+    net_shipped_yield_pct: float | None = None
+    rework_multiplier: float | None = None
+    unattributed_spend_pct: float | None = None
+    fragmentation_warning: bool = False
+    hours_saved_band: dict[str, float] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ScorecardInvestment(_Serializable):
+    features_pct: float | None = None
+    bugs_pct: float | None = None
+    debt_pct: float | None = None
+    ktlo_pct: float | None = None
+    unclassified_pct: float | None = None
+    prod_maint_pct: float | None = None
+    factory_tax_pct: float | None = None
+    treadmill_alert: bool = False
+
+
+@dataclass(frozen=True)
+class ScorecardCapacity(_Serializable):
+    convoy_say_do_pct: float | None = None
+    scope_creep_pct: float | None = None
+    binding_constraint: str = ""
+    busy_util_pct: float | None = None
+    starvation_pct: float | None = None
+    human_retry_p50_s: float | None = None
+
+
+@dataclass(frozen=True)
+class ScorecardGovernance(_Serializable):
+    runson_runtime_pct: float | None = None
+    gh_hosted_minutes: float | None = None
+    protected_path_pct: float | None = None
+    secret_leaks: int | None = None
+    a4_config_pct: float | None = None
+    retired_model_calls: int | None = None
+    socket_clean_pct: float | None = None
+    chair_disagreement_pct: float | None = None
+    chair_skew: float | None = None
+    harness_exception_pct: float | None = None
+
+
+@dataclass(frozen=True)
+class ExecutiveScorecard(_Serializable):
+    speed: ScorecardSpeed = field(default_factory=ScorecardSpeed)
+    quality: ScorecardQuality = field(default_factory=ScorecardQuality)
+    autonomy: ScorecardAutonomy = field(default_factory=ScorecardAutonomy)
+    economics: ScorecardEconomics = field(default_factory=ScorecardEconomics)
+    investment: ScorecardInvestment = field(default_factory=ScorecardInvestment)
+    capacity: ScorecardCapacity = field(default_factory=ScorecardCapacity)
+    governance: ScorecardGovernance = field(default_factory=ScorecardGovernance)
+
+
+@dataclass(frozen=True)
+class StageTiming(_Serializable):
+    stage_name: str = ""
+    duration_s: float | None = None
+    cost_usd: float | None = None
+    source: str = ""  # exact|timeline|coarse
+    p50_s: float | None = None
+    p90_s: float | None = None
+    p95_s: float | None = None
+    n: int = 0
+
+
+@dataclass(frozen=True)
+class OutcomeRecord(_Serializable):
+    outcome_id: str = ""
+    repo_slug: str = ""
+    bead_id: str = ""
+    title: str = ""
+    pr_number: int | None = None
+    pr_url: str = ""
+    convoy_id: str = ""
+    work_line: str = ""
+    invest_bucket: str = "unclassified"
+    cohort: str = ""  # agent_gc|agent_bb|human
+    lane: str = ""
+    complexity_tier: str = ""
+    outcome_points: float | None = None
+    created_ts: str = ""
+    unblocked_ts: str = ""
+    started_ts: str = ""
+    pr_created_ts: str = ""
+    merged_ts: str = ""
+    released_ts: str = ""
+    merge_sha: str = ""
+    autonomy_level: str = ""
+    l2_subtype: str = ""
+    l3_subtype: str = ""
+    h_proxy_min: float | None = None
+    c_direct_usd: float | None = None
+    c_llm_usd: float | None = None
+    c_ci_usd: float | None = None
+    c_infra_usd: float | None = None
+    rework_passes: int | None = None
+    review_rounds: int | None = None
+    ci_cycles: int | None = None
+    pack_sha: str = ""
+    effective_config_sha: str = ""
+    gate_flags: tuple[str, ...] = ()
+    survived_7d: bool | None = None
+    survived_30d: bool | None = None
+    unplanned_line_survival_30d: float | None = None
+    cfr_flag_30d: bool | None = None
+    test_del_warning: bool | None = None
+    stage_timings: tuple[StageTiming, ...] = ()
+
+
+@dataclass(frozen=True)
+class ConvoyOutcomeRollup(_Serializable):
+    convoy_id: str = ""
+    repo_slug: str = ""
+    title: str = ""
+    planned_original: int = 0
+    shipped_original: int = 0
+    shipped: int = 0
+    descoped: int = 0
+    added_creep: int = 0
+    say_do_pct: float | None = None
+    weighted_say_do_pct: float | None = None
+    scope_creep_pct: float | None = None
+    convoy_autonomy_pct: float | None = None
+    c_direct_convoy_usd: float | None = None
+    lead_time_s: float | None = None
+    remaining_pts: float | None = None
+    eta_utc: str = ""
+
+
+@dataclass(frozen=True)
+class QueueAgingBucket(_Serializable):
+    queue: str = ""
+    depth: int = 0
+    oldest_age_s: float | None = None
+    p90_age_s: float | None = None
+    pr_urls: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class WasteInsight(_Serializable):
+    category: str = ""
+    title: str = ""
+    monthly_recoverable_usd: float | None = None
+    b2_uris: tuple[str, ...] = ()
+    linked_beads: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class InterventionROI(_Serializable):
+    intervention_id: str = ""
+    deployed_ts: str = ""
+    repo_scope: str = ""
+    category: str = ""
+    pack_sha: str = ""
+    effective_config_sha: str = ""
+    linked_bead_id: str = ""
+    hypothesis: str = ""
+    verdict: str = "PENDING"
+    n_pre: int = 0
+    n_post: int = 0
+    delta_c_direct_pct: float | None = None
+    delta_h_proxy_pct: float | None = None
+    delta_rework_mult: float | None = None
+    quality_non_regression_ok: bool | None = None
+    verified_savings_usd_mo: float | None = None
+
+
+@dataclass(frozen=True)
+class ConfigCompliance(_Serializable):
+    a4_gc_optimal: bool | None = None
+    hindsight_disabled: bool | None = None
+    jev_gates_off: bool | None = None
+
+
+@dataclass(frozen=True)
+class WaveBabysittingStats(_Serializable):
+    pauses: int = 0
+    budget_stops: int = 0
+    circuit_breakers: int = 0
+    mid_wave_harness_fixes: int = 0
+
+
+@dataclass(frozen=True)
+class OutcomesSnapshot(_Serializable):
+    schema_version: str = OUTCOMES_SCHEMA_VERSION
+    generated_utc: str = ""
+    window_days: int = 30
+    scorecard: ExecutiveScorecard = field(default_factory=ExecutiveScorecard)
+    stage_funnel: tuple[StageTiming, ...] = ()
+    outcomes: tuple[OutcomeRecord, ...] = ()
+    convoys: tuple[ConvoyOutcomeRollup, ...] = ()
+    insights: tuple[WasteInsight, ...] = ()
+    interventions: tuple[InterventionROI, ...] = ()
+    queue_aging: tuple[QueueAgingBucket, ...] = ()
+    config_compliance: ConfigCompliance = field(default_factory=ConfigCompliance)
+    wave_babysitting: WaveBabysittingStats = field(default_factory=WaveBabysittingStats)
 
 
 # --- Panel 4: Live Log Stream ---

@@ -53,6 +53,13 @@ _SECRET_PATTERNS = (
     re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}"),
 )
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_OVERRIDE_REASON_RE = re.compile(
+    r"^(?:(?:manual|human|operator) (?:(?:gate )?override|close|closure|merge|promotion|takeover)"
+    r"|(?:gate )?override"
+    r"|(?:pr )?(?:manually (?:closed|merged|promoted)"
+    r"|(?:closed|merged|promoted) (?:manually|externally|by (?:a )?(?:human|operator))))\b",
+    re.IGNORECASE,
+)
 REDACTED = "[REDACTED]"
 
 
@@ -68,6 +75,11 @@ def scrub_text(text: str) -> str:
 
 def _text(value: object) -> str:
     return value if isinstance(value, str) else ""
+
+
+def _is_override_reason(value: object) -> bool:
+    reason = _text(value).strip().replace("_", " ").replace("-", " ")
+    return _OVERRIDE_REASON_RE.match(reason) is not None
 
 
 def _number(value: object) -> float | None:
@@ -163,6 +175,7 @@ class _Run:
     merge_sha: str
     failure_reason: str
     project_slug: str
+    has_override: bool
 
 
 def _to_run(entry: JsonObject) -> _Run | None:
@@ -196,6 +209,13 @@ def _to_run(entry: JsonObject) -> _Run | None:
         merge_sha=_text(entry.get("merge_sha")),
         failure_reason=_text(entry.get("failure_reason")),
         project_slug=_text(entry.get("project_slug")),
+        has_override=(
+            entry.get("human_override") is True
+            or entry.get("promotion_source") == "external"
+            or entry.get("draft_status") == "merged_external"
+            or entry.get("docs_sync") == "reconciled"
+            or _is_override_reason(entry.get("failure_reason"))
+        ),
     )
 
 
@@ -251,6 +271,7 @@ class BeadsIndex:
     status: dict[str, str]
     title: dict[str, str]
     parent: dict[str, str]  # bead_id -> epic/convoy id
+    override_closures: frozenset[str] = frozenset()
 
 
 def _dep_edges(issue: JsonObject) -> Iterable[tuple[str, str]]:
@@ -275,6 +296,7 @@ def build_beads_index(issues: Iterable[object]) -> BeadsIndex:
     status: dict[str, str] = {}
     title: dict[str, str] = {}
     containers: set[str] = set()
+    override_closures: set[str] = set()
     for issue in items:
         bead = _text(issue["id"])
         live_status = _text(issue.get("status")).lower().replace("-", "_")
@@ -282,6 +304,8 @@ def build_beads_index(issues: Iterable[object]) -> BeadsIndex:
             live_status = "blocked"
         status[bead] = live_status
         title[bead] = _text(issue.get("title"))
+        if live_status == "closed" and _is_override_reason(issue.get("close_reason")):
+            override_closures.add(bead)
         if _text(issue.get("issue_type")).lower() in EPIC_TYPES:
             containers.add(bead)
     parent: dict[str, str] = {}
@@ -300,7 +324,7 @@ def build_beads_index(issues: Iterable[object]) -> BeadsIndex:
                 link(other, bead)
             elif kind in ("parent", "parent-child", "parent_child"):
                 link(bead, other)
-    return BeadsIndex(status, title, parent)
+    return BeadsIndex(status, title, parent, frozenset(override_closures))
 
 
 def load_beads_via_bd(
@@ -434,7 +458,14 @@ def build_analytics(
                 lane=scrub_text(last.lane),
                 attempts=len(group),
                 merged=merged,
-                first_try_merged=merged and len(group) == 1 and not last.is_resume,
+                first_try_merged=(
+                    len(group) == 1
+                    and last.outcome == "merged"
+                    and bool(last.merge_sha.strip())
+                    and not last.is_resume
+                    and not last.has_override
+                    and bead_id not in beads.override_closures
+                ),
                 total_wall_s=sum(r.wall_s for r in group),
                 raw_cost_usd=sum(r.raw_cost for r in group),
                 attributed_cost_usd=sum(costs[i] for i in idxs),
