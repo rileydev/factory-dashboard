@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Fleet Mission Control</title>
+<link rel="stylesheet" href="./static/fleet.css">
+</head>
+<body>
+<header id="fleet-header" class="header">
+  <h1>Fleet Mission Control</h1>
+  <span id="fleet-conn" class="badge connecting">connecting</span>
+  <span id="fleet-updated" class="muted"></span>
+  <button id="fleet-refresh" type="button">Refresh</button>
+  <a id="fleet-overview-link" class="link" href="./api/fleet/overview">Overview (JSON)</a>
+</header>
+<main>
+  <section id="fleet-discovery" class="panel alert-banner" aria-label="Fleet discovery" aria-live="polite" hidden></section>
+  <section id="fleet-kpis" class="panel kpis" aria-label="Fleet KPIs"></section>
+  <section id="fleet-alerts" class="panel alert-banner" aria-label="Blocker alerts" hidden></section>
+  <section id="fleet-hotspots" class="panel" aria-label="Hotspots"></section>
+  <section id="fleet-workspaces" class="panel" aria-label="Factories"></section>
+</main>
+<aside id="fleet-drawer" class="drawer" hidden aria-label="Factory drill-down">
+  <div class="drawer-head">
+    <h2 id="drawer-title">Factory</h2>
+    <button id="drawer-close" type="button">Close</button>
+  </div>
+  <div id="drawer-tabs" class="controls" role="group" aria-label="Drill-down views"></div>
+  <div id="drawer-logs" class="drawer-pane">
+    <div class="controls">
+      <input id="log-bead" type="text" placeholder="bead id" aria-label="Bead filter">
+      <select id="log-level" aria-label="Level filter">
+        <option value="ALL">ALL</option>
+        <option value="INFO">INFO</option>
+        <option value="WARN">WARN</option>
+        <option value="ERROR">ERROR</option>
+      </select>
+      <button id="log-pause" type="button">Pause</button>
+      <label><input id="log-autoscroll" type="checkbox" checked> auto-scroll</label>
+      <span id="log-status" class="badge">idle</span>
+    </div>
+    <div id="log-container" class="log"></div>
+  </div>
+  <div id="drawer-reviews" class="drawer-pane" hidden></div>
+  <div id="drawer-snapshot" class="drawer-pane" hidden></div>
+</aside>
+<script>
+window.__BASE_PATH__ = "{{BASE_PATH}}";
+</script>
+<script src="./static/fleet.js"></script>
+</body>
+</html>
