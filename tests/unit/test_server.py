@@ -1133,3 +1133,44 @@ def test_snapshot_and_events_reuse_only_bounded_analytics_detail(
     assert preview["tasks"][0]["bead_id"] == tasks[-1].bead_id
     assert preview["total_raw_cost_usd"] == 4
     assert attempts_converted == kept_runs * (server_module.SNAPSHOT_MAX_TASKS + 1)
+
+
+def test_snapshot_keeps_newest_history_samples_within_byte_budget(
+    app: DashboardApp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    history = tuple(
+        models_module.TelemetrySample(ts_utc=f"2026-12-16T00:00:{n:05d}Z", cpu_pct=float(n % 100))
+        for n in range(20_000)
+    )
+    app.telemetry_service.get_system_telemetry = lambda: SystemTelemetry(  # type: ignore[method-assign]
+        available=True, history=history
+    )
+    payload = app.snapshot_payload()
+    kept = payload["telemetry"]["history"]
+    assert len(json.dumps(payload)) <= models_module.MAX_SNAPSHOT_BYTES
+    assert 0 < len(kept) < len(history)
+    assert kept[-1]["ts_utc"] == history[-1].ts_utc
+    assert kept == [s.to_dict() for s in history[-len(kept) :]]
+
+
+def test_snapshot_keeps_small_history_with_large_drain_metadata(
+    httpd: FactoryDashboardServer,
+    app: DashboardApp,
+    config: DashboardConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    attempts = {f"fd-{i:04d}": {"outcome": "failed", "detail": "x" * 500} for i in range(2_000)}
+    (config.state_dir / "drain-attempted.json").write_text(json.dumps(attempts), encoding="utf-8")
+    sample = models_module.TelemetrySample(ts_utc="2026-12-16T00:00:00Z", cpu_pct=12.5)
+    monkeypatch.setattr(
+        app.telemetry_service,
+        "get_system_telemetry",
+        lambda: SystemTelemetry(available=True, history=(sample,)),
+    )
+
+    response, body = _request(httpd, "/api/snapshot")
+    assert response.status == 200
+    assert MAX_BODY_BYTES // 2 < len(body) <= MAX_BODY_BYTES
+    snapshot = json.loads(body)
+    assert len(snapshot["drain"]["attempted"]) == len(attempts)
+    assert snapshot["telemetry"]["history"] == [sample.to_dict()]

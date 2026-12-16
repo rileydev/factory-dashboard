@@ -135,6 +135,7 @@ class DashboardApp:
         telemetry_service: TelemetryService | None = None,
         static_dir: Path | None = None,
         analytics_engine: AnalyticsEngine | None = None,
+        analytics_cache_ttl_s: float | None = None,
     ) -> None:
         self.config = config
         self.policy = build_security_policy(config)
@@ -170,12 +171,23 @@ class DashboardApp:
         self.analytics_engine = (
             analytics_engine
             if analytics_engine is not None
-            else AnalyticsEngine(
-                config.state_dir / "drain-runs.jsonl",
-                repo_dir=config.repo_dir,
-                beads_dir=config.beads_dir,
-                litellm_spend_loader=self._spend_usd,
-                project_slug=config.repo_slug,
+            else (
+                AnalyticsEngine(
+                    config.state_dir / "drain-runs.jsonl",
+                    repo_dir=config.repo_dir,
+                    beads_dir=config.beads_dir,
+                    litellm_spend_loader=self._spend_usd,
+                    project_slug=config.repo_slug,
+                )
+                if analytics_cache_ttl_s is None
+                else AnalyticsEngine(
+                    config.state_dir / "drain-runs.jsonl",
+                    repo_dir=config.repo_dir,
+                    beads_dir=config.beads_dir,
+                    litellm_spend_loader=self._spend_usd,
+                    project_slug=config.repo_slug,
+                    cache_ttl_s=analytics_cache_ttl_s,
+                )
             )
         )
         self._analytics_preview_lock = threading.Lock()
@@ -415,6 +427,19 @@ def _json_size(value: object) -> int:
 
 def _snapshot_budget(payload: dict[str, Any]) -> int:
     remaining = MAX_SNAPSHOT_BYTES - _json_size(payload)
+    if remaining >= 0:
+        return remaining
+
+    # Drop the oldest samples until the snapshot fits. Only the final sample lacks a separator.
+    telemetry = payload["telemetry"]
+    history = telemetry["history"]
+    dropped = 0
+    while dropped < len(history) and remaining < 0:
+        remaining += _json_size(history[dropped])
+        dropped += 1
+        if dropped < len(history):
+            remaining += len(", ")
+    telemetry["history"] = history[dropped:]
     if remaining >= 0:
         return remaining
 
