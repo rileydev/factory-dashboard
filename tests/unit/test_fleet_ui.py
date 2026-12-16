@@ -152,7 +152,10 @@ const vm = require('node:vm');
 
 function startFleet(pathname = '/', basePath = '') {
   class Element {
-    constructor() {
+    constructor(tagName, namespaceURI) {
+      this.tagName = tagName;
+      this.namespaceURI = namespaceURI;
+      this.attributes = {};
       this.children = [];
       this.dataset = {};
       this.style = {};
@@ -163,7 +166,7 @@ function startFleet(pathname = '/', basePath = '') {
     appendChild(child) { this.children.push(child); }
     removeChild(child) { this.children.splice(this.children.indexOf(child), 1); }
     addEventListener(name, callback) { this.listeners[name] = callback; }
-    setAttribute() {}
+    setAttribute(name, value) { this.attributes[name] = String(value); }
     click() { this.listeners.click(); }
   }
 
@@ -176,7 +179,8 @@ function startFleet(pathname = '/', basePath = '') {
   let ready;
   const document = {
     getElementById: get,
-    createElement: () => new Element(),
+    createElement: (tagName) => new Element(tagName),
+    createElementNS: (namespaceURI, tagName) => new Element(tagName, namespaceURI),
     addEventListener: (name, callback) => {
       assert.equal(name, 'DOMContentLoaded');
       ready = callback;
@@ -395,10 +399,15 @@ def test_host_strip_disk_detail_and_analytics_render() -> None:
 const { get, publish } = startFleet('/@o/w/apps/fleet/', '');
 const ws = {
   slug: 'a', workspace_name: 'A', disk_used_pct: 91, disk_free_gb: 3.2, disk_pressure: true,
-  active_worker_details: [{ slot: 's1', bead_id: 'fd-1', lane: 'L', state: 'run', elapsed_s: 120 }],
-  open_pr_details: [{ number: 7, title: 'T', is_draft: true, ci_status: 'success' },
-                    { number: 8, title: 'U', has_blocker: true }],
+  active_worker_details: [
+    { slot: 'builder-1', bead_id: 'fd-1', lane: 'thorough', state: 'building', elapsed_s: 120 },
+  ],
+  open_pr_details: [
+    { number: 7, title: 'Add health data', is_draft: true, ci_status: 'passed' },
+    { number: 8, title: 'Fix disk sampling', has_blocker: true, ci_status: 'failed' },
+  ],
   tasks_merged: 2, total_attributed_cost_usd: 1.5, total_wall_s: 7200,
+  cost_per_merged_task_usd: 0.75,
 };
 const host = {
   available: true, hostname: 'h', cpu_pct: 10, mem_pct: 20, swap_pct: 0,
@@ -408,8 +417,16 @@ const host = {
     { cpu_pct: 5, mem_pct: 6, swap_pct: 7, disk_used_pct: 8 },
   ],
 };
-const analytics = { projects: [{ slug: 'a', attributed_cost_usd: 2, total_wall_s: 3600 }],
-  hourly: [{ bucket: 'b', attributed_cost_usd: 1, wall_s: 60 }] };
+const analytics = {
+  projects: [
+    { slug: 'a', attributed_cost_usd: 8, total_wall_s: 3600 },
+    { slug: 'b', attributed_cost_usd: 4, total_wall_s: 7200 },
+  ],
+  hourly: [
+    { bucket: '2026-12-16T18:00Z', attributed_cost_usd: 2, wall_s: 900 },
+    { bucket: '2026-12-16T19:00Z', attributed_cost_usd: 8, wall_s: 2700 },
+  ],
+};
 publish({ workspaces: [ws], host, analytics });
 const hostBox = get('fleet-host');
 assert.equal(hostBox.children[0].textContent, 'Host VM health — h');
@@ -422,12 +439,51 @@ toggle.click();
 assert.equal(detail.hidden, false);
 assert.equal(toggle.textContent, 'Hide details');
 assert.equal(acts.children[0].textContent, 'Open Dashboard');
+
+const text = (element) => element.children.map((child) => child.textContent);
+const [builders, prs, summary] = detail.children;
+assert.equal(builders.firstChild.textContent, 'Active builders');
+assert.deepEqual(builders.children.slice(1).map(text), [
+  ['builder-1', 'fd-1', 'thorough', 'building', '2 min'],
+]);
+assert.equal(prs.firstChild.textContent, 'Open PRs');
+assert.deepEqual(prs.children.slice(1).map(text), [
+  ['#7', 'Add health data', 'draft', 'ci: passed'],
+  ['#8', 'Fix disk sampling', 'blocker', 'ci: failed'],
+]);
+assert.equal(summary.firstChild.textContent, 'Tasks & cost');
+assert.deepEqual(summary.children.slice(1).map(text), [
+  ['Merged tasks', '2'],
+  ['Attributed cost', '$1.50'],
+  ['Wall clock', '2.0 h'],
+  ['Cost / merged task', '$0.75'],
+]);
+
 const an = get('fleet-analytics');
+function assertChart(labels, relativeHeights) {
+  const chart = an.children.find((child) => child.attributes.class === 'bars');
+  assert.ok(chart, 'analytics chart is missing');
+  assert.equal(chart.tagName, 'svg');
+  assert.equal(chart.namespaceURI, 'http://www.w3.org/2000/svg');
+  const bars = chart.children.filter((child) => child.tagName === 'rect');
+  assert.deepEqual(bars.map((bar) => {
+    assert.equal(bar.firstChild.tagName, 'title');
+    return bar.firstChild.textContent;
+  }), labels);
+  const heights = bars.map((bar) => Number(bar.attributes.height));
+  assert.ok(heights.every((height) => height > 0));
+  assert.deepEqual(heights.map((height) => height / Math.max(...heights)), relativeHeights);
+}
 const tabs = an.children[1];
-assert.equal(tabs.children.length, 7);
-assert.equal(tabs.children.at(-1).href, '/@o/w/apps/fleet/api/fleet/analytics.csv?view=projects');
+const csvUrl = '/@o/w/apps/fleet/api/fleet/analytics.csv';
+assert.deepEqual(text(tabs), [
+  'By Project', 'By Epic', 'By Task', 'Hourly', 'Daily', 'Monthly', 'Export CSV',
+]);
+assert.equal(tabs.children.at(-1).href, csvUrl + '?view=projects');
+assertChart(['a: $8.00', 'b: $4.00'], [1, 0.5]);
 tabs.children[3].click();
-assert.equal(get('fleet-analytics').children[1].children.at(-1).href.endsWith('view=hourly'), true);
+assert.equal(an.children[1].children.at(-1).href, csvUrl + '?view=hourly');
+assertChart(['2026-12-16T18:00Z: $2.00', '2026-12-16T19:00Z: $8.00'], [0.25, 1]);
 publish({ workspaces: [], host: { available: false, error: 'x' } });
 assert.equal(get('fleet-host').children[1].textContent, 'Host telemetry unavailable: x');
 """)

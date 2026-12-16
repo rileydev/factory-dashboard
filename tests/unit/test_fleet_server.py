@@ -45,6 +45,7 @@ _OVERVIEW = "/api/fleet/overview"
 class _Upstream(ThreadingHTTPServer):
     def __init__(self) -> None:
         self.calls: SimpleQueue[tuple[str, str | None, str | None]] = SimpleQueue()
+        self.analytics: dict[str, object] = {}
         self.release = threading.Event()
         self.waiting = threading.Event()
         self.disconnected = threading.Event()
@@ -72,7 +73,13 @@ class _WorkspaceHandler(BaseHTTPRequestHandler):
         if parts.path == "/offline/api/snapshot":
             self._json({"detail": credentials}, status=503)
         elif parts.path == "/alpha/api/snapshot":
-            self._json({"drain": {"state": "running"}, "workspace": {"repo_slug": credentials}})
+            self._json(
+                {
+                    "drain": {"state": "running"},
+                    "workspace": {"repo_slug": credentials},
+                    "analytics": upstream.analytics,
+                }
+            )
         elif parts.path == "/alpha/api/reviews/missing-1":
             self._json({"detail": credentials}, status=404)
         elif parts.path == "/alpha/api/logs/stream":
@@ -656,41 +663,172 @@ def test_parser_error_has_security_headers_and_does_not_echo_request(
     _assert_no_credentials(headers + body)
 
 
-def test_analytics_json_csv_and_errors(
-    config: DashboardConfig, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from factory_dashboard.fleet_server import fleet_analytics_csv
+def test_analytics_json_csv_and_errors(config: DashboardConfig, upstream: _Upstream) -> None:
+    task_title = "  =SUM(1,2)\r\nTask title"
+    epic_title = "＠release"
+    upstream.analytics = {
+        "available": True,
+        "tasks_total": 3,
+        "tasks_merged": 2,
+        "total_wall_s": 7200,
+        "total_raw_cost_usd": 8,
+        "total_attributed_cost_usd": 6,
+        "tasks": [
+            {
+                "bead_id": "fd-task",
+                "title": task_title,
+                "live_status": "closed",
+                "epic_id": "fd-epic",
+                "lane": "thorough",
+                "attempts": 2,
+                "merged": True,
+                "first_try_merged": False,
+                "total_wall_s": 900,
+                "raw_cost_usd": 2,
+                "attributed_cost_usd": 1.5,
+            }
+        ],
+        "epics": [
+            {
+                "epic_id": "fd-epic",
+                "title": epic_title,
+                "status": "open",
+                "total_tasks": 2,
+                "merged_tasks": 1,
+                "total_attempts": 3,
+                "total_wall_s": 3600,
+                "raw_cost_usd": 4,
+                "attributed_cost_usd": 3,
+                "cost_per_merged_task_usd": 3,
+            }
+        ],
+        "hourly": [
+            {
+                "bucket": "2026-12-16T19:00Z",
+                "runs": 1,
+                "merged_runs": 1,
+                "wall_s": 900,
+                "raw_cost_usd": 2,
+                "attributed_cost_usd": 1.5,
+            }
+        ],
+        "daily": [
+            {
+                "bucket": "2026-12-16",
+                "runs": 2,
+                "merged_runs": 1,
+                "wall_s": 3600,
+                "raw_cost_usd": 4,
+                "attributed_cost_usd": 3,
+            }
+        ],
+        "monthly": [
+            {
+                "bucket": "2026-12",
+                "runs": 4,
+                "merged_runs": 2,
+                "wall_s": 7200,
+                "raw_cost_usd": 8,
+                "attributed_cost_usd": 6,
+            }
+        ],
+    }
+    bucket_columns = "bucket runs merged_runs wall_s raw_cost_usd attributed_cost_usd".split()
+    expected_csv = {
+        "projects": [
+            (
+                "slug repo_slug total_tasks merged_tasks total_wall_s raw_cost_usd "
+                "attributed_cost_usd litellm_spend_usd cost_per_merged_task_usd"
+            ).split(),
+            [
+                "alpha",
+                "[REDACTED] [REDACTED] [REDACTED]",
+                "3",
+                "2",
+                "7200.0",
+                "8.0",
+                "6.0",
+                "",
+                "3.0",
+            ],
+        ],
+        "tasks": [
+            (
+                "project_slug bead_id title live_status epic_id lane attempts merged "
+                "first_try_merged total_wall_s raw_cost_usd attributed_cost_usd pr_url merge_sha "
+                "first_ts_utc last_ts_utc"
+            ).split(),
+            [
+                "alpha",
+                "fd-task",
+                "'" + task_title,
+                "closed",
+                "fd-epic",
+                "thorough",
+                "2",
+                "True",
+                "False",
+                "900.0",
+                "2.0",
+                "1.5",
+                "",
+                "",
+                "",
+                "",
+            ],
+        ],
+        "epics": [
+            (
+                "project_slug epic_id title status total_tasks merged_tasks total_attempts "
+                "total_wall_s raw_cost_usd attributed_cost_usd cost_per_merged_task_usd"
+            ).split(),
+            [
+                "alpha",
+                "fd-epic",
+                "'" + epic_title,
+                "open",
+                "2",
+                "1",
+                "3",
+                "3600.0",
+                "4.0",
+                "3.0",
+                "3.0",
+            ],
+        ],
+        "hourly": [bucket_columns, ["2026-12-16T19:00Z", "1", "1", "900.0", "2.0", "1.5"]],
+        "daily": [bucket_columns, ["2026-12-16", "2", "1", "3600.0", "4.0", "3.0"]],
+        "monthly": [bucket_columns, ["2026-12", "4", "2", "7200.0", "8.0", "6.0"]],
+    }
 
     app = FleetApp(config)
     assert app.host_sampler is not None
     assert FleetApp(config, host_telemetry=False).host_sampler is None
-    data = {
-        "projects": [
-            {"slug": "=cmd", "repo_slug": "r", "total_tasks": 2, "litellm_spend_usd": None}
-        ],
-        "hourly": [{"bucket": "h", "runs": 1}],
-    }
-    text = fleet_analytics_csv(data, "projects")
-    assert text.splitlines()[1].startswith("'=cmd,r,2,")
-    assert fleet_analytics_csv(data, "tasks").count("\n") == 1
 
     with _running(create_fleet_server(config, app=app)) as server:
         external = {"Host": _EXTERNAL, "X-Forwarded-Prefix": _PREFIX}
         response, body = _request(server, f"{_PREFIX}/api/fleet/analytics", headers=external)
         assert response.status == 200
-        assert json.loads(body)["schema_version"] == "factory-dashboard.fleet-analytics.v1"
+        analytics = json.loads(body)
+        assert analytics["schema_version"] == "factory-dashboard.fleet-analytics.v1"
+        assert analytics["tasks"][0]["title"] == task_title
+        assert analytics["epics"][0]["title"] == epic_title
         _assert_no_credentials(body)
-        for view in ("projects", "tasks", "epics", "hourly", "daily", "monthly"):
+        for view, expected in expected_csv.items():
             response, body = _request(
                 server, f"{_PREFIX}/api/fleet/analytics.csv?view={view}", headers=external
             )
             assert response.status == 200
             assert response.getheader("Content-Type") == "text/csv; charset=utf-8"
-            assert view in response.getheader("Content-Disposition", "")
+            assert response.getheader("Content-Disposition") == (
+                f'attachment; filename="fleet-analytics-{view}.csv"'
+            )
             _assert_no_credentials(body)
-        for query in ("?view=bogus", "?view=tasks&view=epics"):
-            response, body = _request(server, f"/api/fleet/analytics.csv{query}")
-            _assert_problem_status(response, body, 400)
+            assert list(csv.reader(io.StringIO(body.decode("utf-8"), newline=""))) == expected, view
+        for query in ("?view=bogus", "?view=", "?view=tasks&view=epics"):
+            _assert_problem(
+                *_request(server, f"/api/fleet/analytics.csv{query}"), 400, "invalid_view"
+            )
         response, body = _request(server, "/api/fleet/analytics", method="POST")
         assert response.status == 405
         response, body = _request(server, "/api/fleet/overview")
@@ -705,13 +843,10 @@ def test_fleet_analytics_csv_preserves_line_breaks_and_formula_like_text() -> No
     titles = ["First line\rSecond line", "First line\nSecond line", "  =draft", "\nDraft"]
     data = {"tasks": [{"title": title, "total_wall_s": 10} for title in titles]}
     body = fleet_analytics_csv(data, "tasks")
-    rows = list(csv.DictReader(io.StringIO(body, newline="")))
+    reader = csv.DictReader(io.StringIO(body, newline=""))
+    rows = list(reader)
 
     assert [row["title"] for row in rows] == [*titles[:2], "'  =draft", "'\nDraft"]
     assert [row["total_wall_s"] for row in rows] == ["10"] * len(titles)
-
-
-def _assert_problem_status(response: HTTPResponse, body: bytes, status: int) -> None:
-    assert response.status == status
-    assert response.getheader("Content-Type") == "application/problem+json"
-    assert json.loads(body)["status"] == status
+    empty = fleet_analytics_csv({}, "tasks")
+    assert list(csv.reader(io.StringIO(empty, newline=""))) == [reader.fieldnames]
