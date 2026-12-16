@@ -7,6 +7,7 @@ import math
 import os
 import re
 import subprocess
+import threading
 import time
 import urllib.request
 from collections.abc import Callable
@@ -301,8 +302,54 @@ class CgroupTelemetrySampler:
         self._meminfo = meminfo_path
         self._clock = clock or time.monotonic
         self._prev: tuple[float, int] | None = None
+        self._warm_snapshot: SystemTelemetry | None = None
+        self._last_cpu_pct: float | None = None
+        self._warm_thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._warm_lock = threading.Lock()
 
-    def _cpu(self) -> tuple[float | None, float | None, int | None, int | None, bool]:
+    def prime(self) -> None:
+        """Record one baseline CPU sample; never raises."""
+        try:
+            with self._lock:
+                self._cpu(record_baseline=True)
+        except Exception:  # noqa: BLE001 - contract: never raise
+            pass
+
+    def warm_prime(
+        self,
+        *,
+        delay_s: float = 0.25,
+        stop_event: threading.Event | None = None,
+    ) -> threading.Thread | None:
+        """Prime synchronously, then warm ``_prev`` with one delayed sample; never raises."""
+        try:
+            with self._warm_lock:
+                if self._warm_thread is not None:
+                    return self._warm_thread
+                self.prime()
+
+                def _run() -> None:
+                    try:
+                        if stop_event is not None:
+                            if stop_event.wait(delay_s):
+                                return
+                        else:
+                            time.sleep(max(0.0, delay_s))
+                        self.sample()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+                thread = threading.Thread(target=_run, name="telemetry-warm-prime", daemon=True)
+                thread.start()
+                self._warm_thread = thread
+                return thread
+        except Exception:  # noqa: BLE001 - contract: never raise
+            return None
+
+    def _cpu(
+        self, *, record_baseline: bool = False
+    ) -> tuple[float | None, float | None, int | None, int | None, bool]:
         quota_cores: float | None = None
         cpu_pct: float | None = None
         nr_throttled: int | None = None
@@ -330,9 +377,16 @@ class CgroupTelemetrySampler:
                     if quota_cores and quota_cores > 0:
                         cores /= quota_cores
                     cpu_pct = round(cores * 100.0, 2)
+                elif dt_s == 0 and self._last_cpu_pct is not None and not record_baseline:
+                    # Rapid back-to-back call: reuse the last finite sample.
+                    cpu_pct = self._last_cpu_pct
+                    return quota_cores, cpu_pct, nr_throttled, throttled_usec, True
             self._prev = (now, usage)
+            if cpu_pct is not None and math.isfinite(cpu_pct):
+                self._last_cpu_pct = cpu_pct
         else:
             self._prev = None
+            self._last_cpu_pct = None
         return quota_cores, cpu_pct, nr_throttled, throttled_usec, usage is not None
 
     def _memory(self) -> dict[str, int | None]:
@@ -376,7 +430,8 @@ class CgroupTelemetrySampler:
 
     def sample(self) -> SystemTelemetry:
         try:
-            quota, cpu_pct, nr_thr, thr_us, has_usage = self._cpu()
+            with self._lock:
+                quota, cpu_pct, nr_thr, thr_us, has_usage = self._cpu()
             mem = self._memory()
             have_mem = mem["used"] is not None or mem["limit"] is not None
             have_cpu = has_usage or any(v is not None for v in (quota, nr_thr, thr_us))
@@ -384,7 +439,7 @@ class CgroupTelemetrySampler:
                 return SystemTelemetry(
                     available=False, checked_utc=utc_now(), error="no cgroup or meminfo metrics"
                 )
-            return SystemTelemetry(
+            result = SystemTelemetry(
                 available=True,
                 cpu_quota_cores=quota,
                 cpu_pct=cpu_pct,
@@ -399,6 +454,10 @@ class CgroupTelemetrySampler:
                 swap_pct=_pct(mem["swap_used"], mem["swap_limit"]),
                 checked_utc=utc_now(),
             )
+            if cpu_pct is not None:
+                with self._lock:
+                    self._warm_snapshot = result
+            return result
         except Exception:  # noqa: BLE001 - contract: never raise
             return SystemTelemetry(
                 available=False, checked_utc=utc_now(), error="system telemetry sampling failed"
@@ -454,3 +513,11 @@ class TelemetryService:
 
     def get_system_telemetry(self) -> SystemTelemetry:
         return self._sampler.sample()
+
+    def warm_prime(
+        self,
+        *,
+        delay_s: float = 0.25,
+        stop_event: threading.Event | None = None,
+    ) -> threading.Thread | None:
+        return self._sampler.warm_prime(delay_s=delay_s, stop_event=stop_event)

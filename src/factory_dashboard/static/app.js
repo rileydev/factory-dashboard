@@ -59,7 +59,7 @@
 
   function renderHeader(s) {
     var ws = s.workspace || {}, d = s.drain || {};
-    $("ws-identity").textContent = (ws.workspace_name || "?") + " · " + (ws.repo_slug || d.repo_slug || "?");
+    $("ws-identity").textContent = (ws.workspace_name || ws.hostname || "?") + " · " + (ws.repo_slug || d.repo_slug || "?");
     var st = d.available ? (d.state || "missing") : "missing";
     var b = $("drain-badge"); b.textContent = st; b.className = "badge " + st;
     $("stale-badge").hidden = !d.stale;
@@ -148,7 +148,10 @@
     if (!t.available) { put("telemetry", unavailable(t, "telemetry")); }
     else {
       var tw = el("div");
-      tw.appendChild(meter("CPU", t.cpu_pct, fmt(t.cpu_pct) + "% of " + fmt(t.cpu_quota_cores) + " cores, throttled " + fmt(t.cpu_nr_throttled)));
+      var cpuSampling = t.cpu_pct === null || t.cpu_pct === undefined;
+      tw.appendChild(meter("CPU", cpuSampling ? 0 : t.cpu_pct, cpuSampling
+        ? "sampling… (of " + fmt(t.cpu_quota_cores) + " cores, throttled " + fmt(t.cpu_nr_throttled) + ")"
+        : fmt(t.cpu_pct) + "% of " + fmt(t.cpu_quota_cores) + " cores, throttled " + fmt(t.cpu_nr_throttled)));
       tw.appendChild(meter("RAM", t.mem_pct, fmt(t.mem_used_mb, 0) + " / " + fmt(t.mem_limit_mb, 0) + " MB (avail " + fmt(t.mem_avail_mb, 0) + " MB)"));
       tw.appendChild(meter("Swap", t.swap_pct, fmt(t.swap_used_mb, 0) + " / " + fmt(t.swap_limit_mb, 0) + " MB"));
       put("telemetry", tw);
