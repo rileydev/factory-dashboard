@@ -15,6 +15,22 @@ import pytest
 
 from factory_dashboard import cli
 from factory_dashboard.models import DashboardConfig
+from factory_dashboard.security import build_security_policy, validate_host_headers
+
+TOKEN = "tok-SENTINEL-coder-123"
+LLM = "sk-SENTINEL-litellm-456"
+
+
+@pytest.fixture(autouse=True)
+def _stub_git(monkeypatch: pytest.MonkeyPatch) -> None:
+    run = subprocess.run
+
+    def run_without_git(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if command[0] == "git":
+            return subprocess.CompletedProcess(command, 1, stdout="", stderr="")
+        return run(command, **kwargs)
+
+    monkeypatch.setattr(cli.subprocess, "run", run_without_git)
 
 
 def _args(*argv: str):
@@ -95,10 +111,24 @@ def test_invalid_env_port_exits(capsys: pytest.CaptureFixture[str]) -> None:
     assert exc.value.code == 2
 
 
-def test_dry_run(capsys: pytest.CaptureFixture[str]) -> None:
-    assert cli.main(["--dry-run", "--port", "1111"], env={}) == 0
-    data = json.loads(capsys.readouterr().out)
+@pytest.mark.parametrize(
+    ("mode", "coder_url", "expected_url"),
+    [
+        pytest.param([], f"https://user:{TOKEN}@coder.example", "", id="single-workspace"),
+        pytest.param(
+            ["--fleet"], "https://coder.example/coder/", "https://coder.example/coder", id="fleet"
+        ),
+    ],
+)
+def test_dry_run(
+    capsys: pytest.CaptureFixture[str], mode: list[str], coder_url: str, expected_url: str
+) -> None:
+    assert cli.main([*mode, "--dry-run", "--port", "1111"], env={"CODER_URL": coder_url}) == 0
+    output = capsys.readouterr().out
+    assert TOKEN not in output
+    data = json.loads(output)
     assert data["config"]["port"] == 1111
+    assert data["config"]["coder_url"] == expected_url
     assert "allowed_hosts" in data["security_policy"]
 
 
@@ -199,7 +229,8 @@ def test_install_cleans_tmp_on_failure(tmp_path: Path, monkeypatch: pytest.Monke
 
 
 def test_main_print_unit(capsys: pytest.CaptureFixture[str]) -> None:
-    assert cli.main(["--print-systemd-unit"], env={}) == 0
+    env = {"CODER_URL": "https://coder.example/?tenant=staging"}
+    assert cli.main(["--print-systemd-unit"], env=env) == 0
     assert "[Service]" in capsys.readouterr().out
 
 
@@ -353,7 +384,7 @@ def test_main_serves_and_shuts_down(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         cli.signal, "signal", lambda sig, handler: server.handlers.__setitem__(sig, handler)
     )
-    assert cli.main([], env={}) == 0
+    assert cli.main([], env={"CODER_URL": "https://coder.example/?tenant=staging"}) == 0
     assert server.shutdown_called and server.closed
     assert set(server.handlers) == {signal.SIGTERM, signal.SIGINT}
 
@@ -372,7 +403,9 @@ def test_main_real_ephemeral_server(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(cli, "create_server", make)
     monkeypatch.setattr(cli.signal, "signal", lambda *_a: None)
-    assert cli.main(["--port", "0"], env={}) == 0
+    assert (
+        cli.main(["--port", "0"], env={"CODER_URL": "https://coder.example/?tenant=staging"}) == 0
+    )
     assert created
 
 
@@ -381,7 +414,7 @@ def test_python_m_dry_run() -> None:
     env = {k: v for k, v in os.environ.items() if not k.startswith(("FACTORY_DASHBOARD_", "GC_"))}
     env["PYTHONPATH"] = str(root / "src")
     proc = subprocess.run(
-        [sys.executable, "-m", "factory_dashboard", "--dry-run"],
+        [sys.executable, "-m", "factory_dashboard", "--dry-run", "--repo-slug", ""],
         capture_output=True,
         text=True,
         env=env,
@@ -400,3 +433,434 @@ def test_render_unit_absolute_relative_paths_and_newline(tmp_path: Path) -> None
     assert str(Path("beads").absolute()) in exec_line
     assert "\\n" in exec_line
     assert len(text.splitlines()) == 12
+
+
+class _Proc:
+    def __init__(self, out: str = "", rc: int = 0) -> None:
+        self.stdout = out
+        self.returncode = rc
+
+
+def _git(url: str, rc: int = 0) -> Any:
+    return lambda *_a, **_k: _Proc(url + "\n", rc)
+
+
+@pytest.mark.parametrize("slug", ["own/repo", "own/-repo", "own/.github"])
+def test_infer_from_drain_status(tmp_path: Path, slug: str) -> None:
+    (tmp_path / "drain-status.json").write_text(json.dumps({"repo_slug": slug}))
+    assert cli.infer_repo_slug(tmp_path, tmp_path, runner=pytest.fail) == slug
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param("[" * 10_000 + "]" * 10_000, id="deeply-nested"),
+        "not json",
+        "[]",
+        '{"repo_slug": "bad slug"}',
+        '{"repo_slug": "a/."}',
+        '{"repo_slug": "a/.."}',
+        '{"repo_slug": 3}',
+    ],
+)
+def test_infer_malformed_falls_back_to_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str
+) -> None:
+    (tmp_path / "drain-status.json").write_text(content)
+    monkeypatch.setattr(cli.subprocess, "run", _git("git@github.com:a/b.git"))
+    cfg = cli.resolve_config(_args("--state-dir", str(tmp_path), "--repo-dir", str(tmp_path)), {})
+    assert cfg.repo_slug == "a/b"
+
+
+def test_infer_symlink_and_nonregular(tmp_path: Path) -> None:
+    real = tmp_path / "real.json"
+    real.write_text('{"repo_slug": "evil/link"}')
+    (tmp_path / "drain-status.json").symlink_to(real)
+    assert cli.infer_repo_slug(tmp_path, tmp_path, runner=_git("")) == ""
+    other = tmp_path / "o"
+    (other / "drain-status.json").mkdir(parents=True)
+    assert cli.infer_repo_slug(other, other, runner=_git("")) == ""
+
+
+@pytest.mark.parametrize(
+    ("url", "slug"),
+    [
+        ("git@github.com:a/b.git", "a/b"),
+        ("git@github.com:a/b", "a/b"),
+        ("https://github.com/a/b.git", "a/b"),
+        ("https://github.com/a/b/", "a/b"),
+        ("ssh://git@github.com/a/b.git", "a/b"),
+        ("https://github.com/a/.github.git", "a/.github"),
+        ("https://github.com/a/-repo.git", "a/-repo"),
+        ("https://github.com/a/.", ""),
+        ("https://github.com/a/..", ""),
+    ],
+)
+def test_infer_git_urls(tmp_path: Path, url: str, slug: str) -> None:
+    seen: list[Any] = []
+
+    def runner(cmd: Any, **kw: Any) -> _Proc:
+        seen.append((cmd, kw))
+        return _Proc(url)
+
+    assert cli.infer_repo_slug(tmp_path, tmp_path, runner=runner) == slug
+    assert seen[0][0] == ["git", "-C", str(tmp_path), "remote", "get-url", "origin"]
+    assert seen[0][1]["timeout"] == 3
+
+
+def test_infer_git_failures(tmp_path: Path) -> None:
+    assert cli.infer_repo_slug(tmp_path, tmp_path, runner=_git("git@github.com:a/b", 1)) == ""
+    assert cli.infer_repo_slug(tmp_path, tmp_path, runner=_git("https://example.com/a/b")) == ""
+
+    def timeout(*_a: Any, **_k: Any) -> Any:
+        raise subprocess.TimeoutExpired("git", 3)
+
+    def missing(*_a: Any, **_k: Any) -> Any:
+        raise FileNotFoundError("git")
+
+    assert cli.infer_repo_slug(tmp_path, tmp_path, runner=timeout) == ""
+    assert cli.infer_repo_slug(tmp_path, tmp_path, runner=missing) == ""
+
+
+def test_resolve_config_infers_repo_slug(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[Any] = []
+    monkeypatch.setattr(cli, "infer_repo_slug", lambda s, r: calls.append((s, r)) or "x/y")
+    cfg = cli.resolve_config(_args("--state-dir", "/s", "--repo-dir", "/r"), {})
+    assert cfg.repo_slug == "x/y" and calls == [(Path("/s"), Path("/r"))]
+    assert cli.resolve_config(_args("--repo-slug", "a/b"), {}).repo_slug == "a/b"
+    assert cli.resolve_config(_args(), {"FACTORY_DASHBOARD_REPO_SLUG": "e/f"}).repo_slug == "e/f"
+    assert len(calls) == 1
+    assert cli.resolve_config(_args("--fleet"), {}).repo_slug == ""
+    assert len(calls) == 1
+
+
+def test_workspace_identity_precedence() -> None:
+    bp = "/@pathown/pathws.main/apps/factory-dashboard"
+    cfg = cli.resolve_config(_args("--base-path", bp), {})
+    assert (cfg.workspace_owner, cfg.workspace_name, cfg.workspace_id) == ("pathown", "pathws", "")
+    env = {
+        "CODER_WORKSPACE_ID": "eid",
+        "CODER_WORKSPACE_NAME": "ews",
+        "CODER_WORKSPACE_OWNER": "eown",
+    }
+    cfg = cli.resolve_config(_args("--base-path", bp), env)
+    assert (cfg.workspace_owner, cfg.workspace_name, cfg.workspace_id) == ("eown", "ews", "eid")
+    env["CODER_WORKSPACE_OWNER_NAME"] = "eown2"
+    assert cli.resolve_config(_args(), env).workspace_owner == "eown2"
+    cfg = cli.resolve_config(
+        _args(
+            "--base-path",
+            bp,
+            "--workspace-id",
+            "cid",
+            "--workspace-name",
+            "cws",
+            "--workspace-owner",
+            "cown",
+        ),
+        env,
+    )
+    assert (cfg.workspace_owner, cfg.workspace_name, cfg.workspace_id) == ("cown", "cws", "cid")
+
+
+def test_unit_identity_flags_and_empty_identity() -> None:
+    cfg = replace(DashboardConfig(), workspace_id="i", workspace_name="n", workspace_owner="o")
+    text = cli.render_systemd_unit(cfg, python_executable="/py")
+    assert "--workspace-id i --workspace-name n --workspace-owner o" in text
+    assert "Environment=" not in text
+    empty = cli.render_systemd_unit(DashboardConfig(), python_executable="/py")
+    assert len(empty.splitlines()) == 12
+    assert "Environment=" not in empty and "--workspace" not in empty
+
+
+def test_fleet_flags_and_ports() -> None:
+    cfg = cli.resolve_config(_args("--fleet"), {})
+    assert cfg.fleet_mode and cfg.port == 8375
+    assert cli.resolve_config(_args("--fleet", "--port", "9"), {}).port == 9
+    assert cli.resolve_config(_args("--fleet"), {"FACTORY_DASHBOARD_PORT": "7"}).port == 7
+    single = cli.resolve_config(_args(), {})
+    assert not single.fleet_mode and single.port == 8374
+    assert (cfg.fleet_cache_ttl_s, cfg.fleet_request_timeout_s, cfg.fleet_max_workers) == (
+        8.0,
+        5.0,
+        8,
+    )
+    assert cfg.coder_app_slug == "factory-dashboard" and cfg.coder_workspace_query == ""
+    assert (
+        _args().fleet_unit_name == cli.DEFAULT_FLEET_UNIT_NAME == "factory-fleet-dashboard.service"
+    )
+    env = {
+        "CODER_URL": "https://coder.example/coder/",
+        "CODER_API_TOKEN_FILE": "/tok",
+        "FACTORY_DASHBOARD_CODER_QUERY": "owner:me",
+        "FACTORY_DASHBOARD_CODER_APP_SLUG": "app",
+        "FACTORY_DASHBOARD_FLEET_TARGETS": "/t.json",
+    }
+    cfg = cli.resolve_config(_args("--fleet"), env)
+    assert cfg.coder_url == "https://coder.example/coder" and cfg.coder_token_file == Path("/tok")
+    assert cfg.coder_workspace_query == "owner:me" and cfg.coder_app_slug == "app"
+    assert cfg.fleet_targets_file == Path("/t.json")
+
+
+def _fleet_cfg() -> DashboardConfig:
+    return cli.resolve_config(
+        _args(
+            "--fleet",
+            "--coder-url",
+            "https://coder.example",
+            "--coder-token-file",
+            "/etc/tok",
+            "--fleet-targets",
+            "/etc/t.json",
+            "--coder-workspace-query",
+            "owner:me",
+            "--allowed-hosts",
+            "h.example",
+            "--base-path",
+            "/x",
+        ),
+        {"CODER_API_TOKEN": TOKEN, "LITELLM_API_KEY": LLM},
+    )
+
+
+def test_render_fleet_unit_no_secrets() -> None:
+    cfg = replace(_fleet_cfg(), coder_url="https://coder.example/coder/")
+    text = cli.render_fleet_systemd_unit(cfg, python_executable="/py")
+    assert "EnvironmentFile=-/etc/factory-fleet-dashboard/env" in text
+    exec_line = next(ln for ln in text.splitlines() if ln.startswith("ExecStart="))
+    for part in (
+        "/py -m factory_dashboard --fleet",
+        "--port 8375",
+        "--coder-url https://coder.example/coder --coder-token-file /etc/tok",
+        "--fleet-targets /etc/t.json",
+        "--coder-workspace-query owner:me",
+        "--coder-app-slug factory-dashboard",
+        "--allowed-hosts=h.example",
+        "--base-path /x",
+    ):
+        assert part in exec_line
+    assert "Environment=" not in text.replace("EnvironmentFile=", "")
+    assert TOKEN not in text and LLM not in text
+    assert "CODER_API_TOKEN=" not in text and "LITELLM_API_KEY" not in text
+    assert TOKEN not in cli.render_systemd_unit(cfg) and LLM not in cli.render_systemd_unit(cfg)
+    minimal = cli.render_fleet_systemd_unit(
+        replace(DashboardConfig(), fleet_mode=True), env_file="/e"
+    )
+    assert "EnvironmentFile=-/e" in minimal and "--coder-url" not in minimal
+    assert "--allowed-hosts" not in minimal
+
+
+def test_tailscale_instructions() -> None:
+    text = cli.format_tailscale_serve_instructions(_fleet_cfg())
+    assert "tailscale serve --bg --https=8443 http://127.0.0.1:8375" in text
+    assert "9443" in cli.format_tailscale_serve_instructions(_fleet_cfg(), https_port=9443)
+    assert TOKEN not in text and LLM not in text
+
+
+def test_install_fleet_unit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[Any] = []
+    monkeypatch.setattr(cli.shutil, "which", lambda _n: "/bin/systemctl")
+    path = cli.install_fleet_systemd_unit(
+        _fleet_cfg(),
+        unit_dir=tmp_path / "u",
+        python_executable="/py",
+        runner=lambda *a, **k: calls.append(a),
+    )
+    assert path == tmp_path / "u" / "factory-fleet-dashboard.service"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o644
+    assert "--fleet" in path.read_text() and TOKEN not in path.read_text()
+    assert [p.name for p in path.parent.iterdir()] == [path.name]
+    assert calls[0][0] == ["systemctl", "--user", "daemon-reload"]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "x",
+        "../x.service",
+        "a/b.service",
+        ".service",
+        "fleet east.service",
+        "@east.service",
+        "x" * 248 + ".service",
+    ],
+)
+def test_install_fleet_rejects_bad_names(tmp_path: Path, name: str) -> None:
+    with pytest.raises(ValueError, match="invalid systemd unit name"):
+        cli.install_fleet_systemd_unit(_fleet_cfg(), unit_dir=tmp_path, unit_name=name)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "name", [r"fleet\x20east.service", "fleet@east.service", "x" * 247 + ".service"]
+)
+def test_install_fleet_accepts_valid_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    monkeypatch.setattr(cli.shutil, "which", lambda _n: None)
+    path = cli.install_fleet_systemd_unit(_fleet_cfg(), unit_dir=tmp_path, unit_name=name)
+    assert path.name == name and path.is_file()
+
+
+def test_main_print_fleet_unit(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["--print-fleet-systemd-unit"], env={"CODER_API_TOKEN": TOKEN}) == 0
+    out = capsys.readouterr().out
+    assert "--fleet" in out and "--port 8375" in out and TOKEN not in out
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--fleet", "--dry-run"],
+        ["--fleet"],
+        ["--print-fleet-systemd-unit"],
+        ["--install-fleet-systemd"],
+    ],
+)
+@pytest.mark.parametrize("from_env", [True, False])
+def test_main_rejects_credential_bearing_coder_url(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    flags: list[str],
+    from_env: bool,
+) -> None:
+    monkeypatch.setattr(cli.Path, "home", classmethod(lambda _c: tmp_path))
+    monkeypatch.setattr(cli.shutil, "which", lambda _n: None)
+    monkeypatch.setattr(cli, "create_fleet_server", lambda _c: pytest.fail("fleet server started"))
+    url = f"https://user:{TOKEN}@coder.example"
+    argv = flags if from_env else [*flags, "--coder-url", url]
+    env = {"CODER_URL": url} if from_env else {}
+    with pytest.raises(SystemExit) as exc:
+        cli.main(argv, env=env)
+    assert exc.value.code == 2
+    result = capsys.readouterr()
+    assert result.out == ""
+    assert "invalid Coder URL" in result.err
+    assert TOKEN not in result.err
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_single_dry_run_rejects_explicit_credential_bearing_url(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    url = f"https://user:{TOKEN}@coder.example"
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--dry-run", "--coder-url", url], env={})
+    assert exc.value.code == 2
+    result = capsys.readouterr()
+    assert result.out == ""
+    assert "invalid Coder URL" in result.err
+    assert TOKEN not in result.err
+
+
+def test_render_fleet_unit_rejects_credential_bearing_coder_url() -> None:
+    config = replace(_fleet_cfg(), coder_url=f"https://user:{TOKEN}@coder.example")
+    with pytest.raises(ValueError, match="invalid Coder URL") as exc:
+        cli.render_fleet_systemd_unit(config)
+    assert TOKEN not in str(exc.value)
+
+
+def test_main_install_fleet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cli.Path, "home", classmethod(lambda _c: tmp_path))
+    monkeypatch.setattr(cli.shutil, "which", lambda _n: None)
+    flags = ["--install-fleet-systemd", "--max-sse-clients", "1", "--sse-poll-interval-s", "0.25"]
+    assert cli.main(flags, env={"LITELLM_API_KEY": LLM}) == 0
+    out = capsys.readouterr().out
+    unit = tmp_path / ".config/systemd/user/factory-fleet-dashboard.service"
+    assert str(unit) in out and "tailscale serve" in out and LLM not in out
+    command = next(line for line in unit.read_text().splitlines() if line.startswith("ExecStart="))
+    argv = shlex.split(command.removeprefix("ExecStart="))
+    assert argv[:3] == [sys.executable, "-m", "factory_dashboard"]
+    restored = cli.resolve_config(_args(*argv[3:]), {})
+    assert restored.fleet_mode
+    assert (restored.max_sse_clients, restored.sse_poll_interval_s) == (1, 0.25)
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--install-fleet-systemd", "--fleet-unit-name", "../evil"], env={})
+    assert exc.value.code == 2
+
+
+def test_tailscale_reinstall_allows_advertised_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cli.Path, "home", classmethod(lambda _c: tmp_path))
+    monkeypatch.setattr(cli.shutil, "which", lambda _n: None)
+    flags = ["--install-fleet-systemd"]
+    host = "fleet.example-tailnet.ts.net"
+    unit = tmp_path / ".config/systemd/user/factory-fleet-dashboard.service"
+
+    def check_host() -> tuple[int | None, str, str]:
+        command = next(
+            line for line in unit.read_text().splitlines() if line.startswith("ExecStart=")
+        )
+        argv = shlex.split(command.removeprefix("ExecStart="))
+        config = cli.resolve_config(_args(*argv[3:]), {})
+        return validate_host_headers([f"{host}:8443"], build_security_policy(config))
+
+    assert cli.main(flags, env={}) == 0
+    instructions = capsys.readouterr().out
+    assert check_host()[:2] == (421, "host_not_allowed")
+    option = next(line.strip() for line in instructions.splitlines() if "--allowed-hosts " in line)
+    assert option == "--allowed-hosts '<tailnet-dns-name>'"
+    assert cli.main([*flags, *shlex.split(option.replace("<tailnet-dns-name>", host))], env={}) == 0
+    assert check_host() == (None, host, "")
+
+
+def test_main_install_fleet_reload_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def fail(*_a: Any, **_k: Any) -> None:
+        raise cli.SystemdReloadError("reload failed")
+
+    monkeypatch.setattr(cli, "install_fleet_systemd_unit", fail)
+    assert cli.main(["--install-fleet-systemd"], env={}) == 1
+    assert "reload failed" in capsys.readouterr().err
+
+
+def test_main_dispatches_to_fleet_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    server = FakeServer()
+    seen: list[DashboardConfig] = []
+
+    def make(config: DashboardConfig) -> FakeServer:
+        seen.append(config)
+        return server
+
+    monkeypatch.setattr(cli, "create_fleet_server", make)
+    monkeypatch.setattr(cli, "create_server", lambda _c: pytest.fail("single server used"))
+    monkeypatch.setattr(
+        cli.signal, "signal", lambda sig, handler: server.handlers.__setitem__(sig, handler)
+    )
+    flags = ["--fleet", "--coder-url", "https://coder.example/coder/"]
+    assert cli.main(flags, env={"CODER_URL": "https://ignored.example"}) == 0
+    assert seen[0].fleet_mode and seen[0].port == 8375
+    assert seen[0].coder_url == "https://coder.example/coder"
+    assert server.shutdown_called and server.closed
+
+
+def test_infer_symlinked_state_dir_rejected(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "drain-status.json").write_text('{"repo_slug": "evil/dir"}')
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    assert cli.infer_repo_slug(link, tmp_path, runner=_git("")) == ""
+
+
+def test_explicit_empty_repo_slug_disables_inference(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli, "infer_repo_slug", lambda *_a: pytest.fail("unexpected inference"))
+    assert (
+        cli.resolve_config(
+            _args("--repo-slug", ""), {"FACTORY_DASHBOARD_REPO_SLUG": "a/b"}
+        ).repo_slug
+        == ""
+    )
+    assert cli.resolve_config(_args(), {"FACTORY_DASHBOARD_REPO_SLUG": ""}).repo_slug == ""
+
+
+def test_fleet_unit_persists_supervisor_toml() -> None:
+    args = _args("--fleet", "--supervisor-toml", "/srv/fleet/supervisor.toml")
+    cfg = cli.resolve_config(args, {})
+    unit = cli.render_fleet_systemd_unit(cfg, python_executable="python3")
+    assert "--supervisor-toml /srv/fleet/supervisor.toml" in unit

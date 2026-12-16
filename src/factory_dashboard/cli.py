@@ -5,8 +5,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -17,11 +19,19 @@ from pathlib import Path
 from types import FrameType
 from typing import Any
 
-from factory_dashboard.models import DashboardConfig
+from factory_dashboard.fleet_discovery import normalize_coder_url
+from factory_dashboard.fleet_server import create_fleet_server
+from factory_dashboard.models import DashboardConfig, parse_coder_base_path
 from factory_dashboard.security import build_security_policy, parse_external_access_url
 from factory_dashboard.server import create_server
 
 DEFAULT_UNIT_NAME = "factory-dashboard.service"
+DEFAULT_FLEET_UNIT_NAME = "factory-fleet-dashboard.service"
+DEFAULT_FLEET_PORT = 8375
+DEFAULT_FLEET_ENV_FILE = "/etc/factory-fleet-dashboard/env"
+_REPO_SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+")
+_GIT_REMOTE_PREFIX_RE = re.compile(r"git@github\.com:|https://github\.com/|ssh://git@github\.com/")
+_FLEET_UNIT_NAME_RE = re.compile(r"[A-Za-z0-9:_.\\-]+(?:@[A-Za-z0-9:_.@\\-]*)?\.service")
 _RUNTIME_CONFIG_FIELDS = (
     "branch_prefix",
     "pr_cache_ttl_s",
@@ -61,6 +71,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--print-systemd-unit", action="store_true")
     p.add_argument("--install-systemd", action="store_true")
     p.add_argument("--systemd-unit-name", default=DEFAULT_UNIT_NAME)
+    p.add_argument("--workspace-id", default=None)
+    p.add_argument("--workspace-name", default=None)
+    p.add_argument("--workspace-owner", default=None)
+    p.add_argument("--fleet", action="store_true", help="Run the multi-workspace fleet dashboard.")
+    p.add_argument("--coder-url", default=None)
+    p.add_argument("--coder-token-file", default=None)
+    p.add_argument("--coder-workspace-query", default=None)
+    p.add_argument("--coder-app-slug", default=None)
+    p.add_argument("--fleet-targets", default=None)
+    p.add_argument("--fleet-cache-ttl-s", type=float, default=8.0)
+    p.add_argument("--fleet-request-timeout-s", type=float, default=5.0)
+    p.add_argument("--fleet-max-workers", type=int, default=8)
+    p.add_argument("--print-fleet-systemd-unit", action="store_true")
+    p.add_argument("--install-fleet-systemd", action="store_true")
+    p.add_argument("--fleet-unit-name", default=DEFAULT_FLEET_UNIT_NAME)
     return p
 
 
@@ -73,27 +98,123 @@ def _pick(cli: Any, env: Mapping[str, str], key: str, default: Any) -> Any:
     return default
 
 
+def _validated_coder_url(raw: str) -> str:
+    if not raw:
+        return ""
+    url = normalize_coder_url(raw)
+    if not url:
+        raise ValueError("invalid Coder URL in --coder-url or CODER_URL")
+    return url
+
+
+def _valid_repo_slug(slug: str) -> bool:
+    return _REPO_SLUG_RE.fullmatch(slug) is not None and not slug.endswith(("/.", "/.."))
+
+
+def _read_drain_repo_slug(state_dir: Path) -> str:
+    try:
+        dir_fd = os.open(state_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return ""
+    try:
+        fd = os.open(
+            "drain-status.json",
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            dir_fd=dir_fd,
+        )
+    except OSError:
+        return ""
+    finally:
+        os.close(dir_fd)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return ""
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            data = json.loads(fh.read(1_048_576).decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return ""
+    finally:
+        os.close(fd)
+    slug = data.get("repo_slug") if isinstance(data, dict) else None
+    if isinstance(slug, str) and _valid_repo_slug(slug):
+        return slug
+    return ""
+
+
+def infer_repo_slug(
+    state_dir: Path, repo_dir: Path, *, runner: Callable[..., Any] | None = None
+) -> str:
+    """Infer ``owner/repo`` from drain-status.json, then the git origin remote."""
+    if slug := _read_drain_repo_slug(state_dir):
+        return slug
+    try:
+        proc = (runner or subprocess.run)(
+            ["git", "-C", str(repo_dir), "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return ""
+        url = str(proc.stdout).strip()
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ""
+    match = _GIT_REMOTE_PREFIX_RE.match(url)
+    if match is None:
+        return ""
+    slug = url[match.end() :].removesuffix("/").removesuffix(".git")
+    return slug if _valid_repo_slug(slug) else ""
+
+
 def resolve_config(
     args: argparse.Namespace, env: Mapping[str, str] | None = None
 ) -> DashboardConfig:
     """Resolve config from CLI flags, falling back to environment, then defaults."""
     env = os.environ if env is None else env
     base = DashboardConfig()
-    port = _pick(args.port, env, "FACTORY_DASHBOARD_PORT", base.port)
+    fleet = bool(args.fleet or args.print_fleet_systemd_unit or args.install_fleet_systemd)
+    port = _pick(
+        args.port, env, "FACTORY_DASHBOARD_PORT", DEFAULT_FLEET_PORT if fleet else base.port
+    )
     try:
         port = int(port)
     except (TypeError, ValueError):
         raise ValueError(f"invalid port: {port!r}") from None
+    coder_url = _pick(args.coder_url, env if fleet else {}, "CODER_URL", base.coder_url)
+    coder_url = _validated_coder_url(coder_url)
     beads = _pick(args.beads_dir, env, "GC_PROD_BEADS_DIR", None)
     hosts_raw = _pick(args.allowed_hosts, env, "FACTORY_DASHBOARD_ALLOWED_HOSTS", "")
     hosts = tuple(h.strip() for h in str(hosts_raw).split(",") if h.strip())
+    state_dir = Path(_pick(args.state_dir, env, "GC_DRAIN_STATE_DIR", base.state_dir))
+    repo_dir = Path(_pick(args.repo_dir, env, "FACTORY_DASHBOARD_REPO_DIR", base.repo_dir))
+    repo_slug = args.repo_slug
+    if repo_slug is None:
+        repo_slug = env.get("FACTORY_DASHBOARD_REPO_SLUG")
+    if repo_slug is None:
+        repo_slug = base.repo_slug if fleet else infer_repo_slug(state_dir, repo_dir)
+    base_path = _pick(args.base_path, env, "FACTORY_DASHBOARD_BASE_PATH", base.base_path)
+    path_owner, path_name = parse_coder_base_path(base_path)
+    workspace_id = _pick(args.workspace_id, env, "CODER_WORKSPACE_ID", "")
+    workspace_name = _pick(args.workspace_name, env, "CODER_WORKSPACE_NAME", "") or path_name
+    workspace_owner = (
+        _pick(
+            args.workspace_owner,
+            env,
+            "CODER_WORKSPACE_OWNER_NAME",
+            env.get("CODER_WORKSPACE_OWNER", ""),
+        )
+        or path_owner
+    )
+    coder_token_file = _pick(args.coder_token_file, env, "CODER_API_TOKEN_FILE", None)
+    fleet_targets = _pick(args.fleet_targets, env, "FACTORY_DASHBOARD_FLEET_TARGETS", None)
     config = replace(
         base,
         host=_pick(args.host, env, "FACTORY_DASHBOARD_HOST", base.host),
         port=port,
-        state_dir=Path(_pick(args.state_dir, env, "GC_DRAIN_STATE_DIR", base.state_dir)),
-        repo_dir=Path(_pick(args.repo_dir, env, "FACTORY_DASHBOARD_REPO_DIR", base.repo_dir)),
-        repo_slug=_pick(args.repo_slug, env, "FACTORY_DASHBOARD_REPO_SLUG", base.repo_slug),
+        state_dir=state_dir,
+        repo_dir=repo_dir,
+        repo_slug=repo_slug,
         beads_dir=Path(beads) if beads else None,
         supervisor_toml=Path(
             _pick(
@@ -103,14 +224,27 @@ def resolve_config(
                 base.supervisor_toml,
             )
         ),
-        base_path=_pick(args.base_path, env, "FACTORY_DASHBOARD_BASE_PATH", base.base_path),
+        base_path=base_path,
         allowed_hosts=hosts,
         external_access_url=_pick(
             args.external_access_url, env, "GC_EXTERNAL_ACCESS_URL", base.external_access_url
         ),
-        workspace_id=env.get("CODER_WORKSPACE_ID", ""),
-        workspace_name=env.get("CODER_WORKSPACE_NAME", ""),
-        workspace_owner=env.get("CODER_WORKSPACE_OWNER_NAME", ""),
+        workspace_id=workspace_id,
+        workspace_name=workspace_name,
+        workspace_owner=workspace_owner,
+        fleet_mode=fleet,
+        coder_url=coder_url,
+        coder_token_file=Path(coder_token_file) if coder_token_file else None,
+        coder_workspace_query=_pick(
+            args.coder_workspace_query, env, "FACTORY_DASHBOARD_CODER_QUERY", ""
+        ),
+        coder_app_slug=_pick(
+            args.coder_app_slug, env, "FACTORY_DASHBOARD_CODER_APP_SLUG", base.coder_app_slug
+        ),
+        fleet_targets_file=Path(fleet_targets) if fleet_targets else None,
+        fleet_cache_ttl_s=args.fleet_cache_ttl_s,
+        fleet_request_timeout_s=args.fleet_request_timeout_s,
+        fleet_max_workers=args.fleet_max_workers,
     )
     overrides = {
         name: value for name in _RUNTIME_CONFIG_FIELDS if (value := getattr(args, name)) is not None
@@ -155,6 +289,12 @@ def render_systemd_unit(config: DashboardConfig, *, python_executable: str | Non
         argv += ["--beads-dir", str(Path(config.beads_dir).absolute())]
     if config.base_path:
         argv += ["--base-path", config.base_path]
+    if config.workspace_id:
+        argv += ["--workspace-id", config.workspace_id]
+    if config.workspace_name:
+        argv += ["--workspace-name", config.workspace_name]
+    if config.workspace_owner:
+        argv += ["--workspace-owner", config.workspace_owner]
 
     # Preserve the URL's host without persisting its path or query string.
     allowed_hosts = config.allowed_hosts
@@ -185,15 +325,7 @@ def render_systemd_unit(config: DashboardConfig, *, python_executable: str | Non
     )
 
 
-def install_systemd_unit(
-    config: DashboardConfig,
-    *,
-    unit_dir: Path | None = None,
-    unit_name: str = DEFAULT_UNIT_NAME,
-    python_executable: str | None = None,
-    runner: Callable[..., Any] | None = None,
-) -> Path:
-    """Atomically write the user unit and reload systemd if available."""
+def _validate_unit_name(unit_name: str) -> None:
     if (
         not unit_name.endswith(".service")
         or unit_name == ".service"
@@ -203,11 +335,17 @@ def install_systemd_unit(
         or "\0" in unit_name
     ):
         raise ValueError(f"invalid systemd unit name: {unit_name!r}")
-    target_dir = unit_dir if unit_dir is not None else Path.home() / ".config/systemd/user"
+
+
+def _write_unit(
+    content: str,
+    target_dir: Path,
+    unit_name: str,
+    runner: Callable[..., Any] | None,
+) -> Path:
     target_dir.mkdir(parents=True, exist_ok=True)
     target = target_dir / unit_name
-    content = render_systemd_unit(config, python_executable=python_executable)
-    fd, tmp_name = tempfile.mkstemp(dir=target_dir, prefix=f".{unit_name}.", suffix=".tmp")
+    fd, tmp_name = tempfile.mkstemp(dir=target_dir, prefix=".factory-dashboard-", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(content)
@@ -226,6 +364,114 @@ def install_systemd_unit(
                 f"Unit written to {target}. systemctl --user daemon-reload failed ({exc})."
             ) from exc
     return target
+
+
+def install_systemd_unit(
+    config: DashboardConfig,
+    *,
+    unit_dir: Path | None = None,
+    unit_name: str = DEFAULT_UNIT_NAME,
+    python_executable: str | None = None,
+    runner: Callable[..., Any] | None = None,
+) -> Path:
+    """Atomically write the user unit and reload systemd if available."""
+    _validate_unit_name(unit_name)
+    target_dir = unit_dir if unit_dir is not None else Path.home() / ".config/systemd/user"
+    content = render_systemd_unit(config, python_executable=python_executable)
+    return _write_unit(content, target_dir, unit_name, runner)
+
+
+def render_fleet_systemd_unit(
+    config: DashboardConfig,
+    *,
+    python_executable: str | None = None,
+    env_file: str = DEFAULT_FLEET_ENV_FILE,
+) -> str:
+    """Render the always-on fleet user unit. Secrets come only from ``env_file``."""
+    python = python_executable or sys.executable or "python3"
+    argv = [
+        python,
+        "-m",
+        "factory_dashboard",
+        "--fleet",
+        "--host",
+        config.host,
+        "--port",
+        str(config.port),
+    ]
+    if coder_url := _validated_coder_url(config.coder_url):
+        argv += ["--coder-url", coder_url]
+    if config.coder_token_file is not None:
+        argv += ["--coder-token-file", str(Path(config.coder_token_file).absolute())]
+    if config.coder_workspace_query:
+        argv += ["--coder-workspace-query", config.coder_workspace_query]
+    argv += ["--coder-app-slug", config.coder_app_slug]
+    if config.fleet_targets_file is not None:
+        argv += ["--fleet-targets", str(Path(config.fleet_targets_file).absolute())]
+    argv += [
+        f"--fleet-cache-ttl-s={config.fleet_cache_ttl_s}",
+        f"--fleet-request-timeout-s={config.fleet_request_timeout_s}",
+        f"--fleet-max-workers={config.fleet_max_workers}",
+        f"--sse-poll-interval-s={config.sse_poll_interval_s}",
+        f"--max-sse-clients={config.max_sse_clients}",
+    ]
+    if config.base_path:
+        argv += ["--base-path", config.base_path]
+    argv += ["--supervisor-toml", str(config.supervisor_toml.absolute())]
+    allowed_hosts = config.allowed_hosts
+    if external_host := parse_external_access_url(config.external_access_url):
+        allowed_hosts = (*allowed_hosts, external_host)
+    if allowed_hosts:
+        argv.append(f"--allowed-hosts={','.join(allowed_hosts)}")
+    exec_start = " ".join(_quote(a) for a in argv)
+    return (
+        "[Unit]\n"
+        "Description=Gas City factory fleet dashboard\n"
+        "After=network-online.target\n"
+        "Wants=network-online.target\n"
+        "\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"EnvironmentFile=-{env_file}\n"
+        f"ExecStart={exec_start}\n"
+        "Restart=always\n"
+        "RestartSec=5\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+
+
+def install_fleet_systemd_unit(
+    config: DashboardConfig,
+    *,
+    unit_dir: Path | None = None,
+    unit_name: str = DEFAULT_FLEET_UNIT_NAME,
+    python_executable: str | None = None,
+    env_file: str = DEFAULT_FLEET_ENV_FILE,
+    runner: Callable[..., Any] | None = None,
+) -> Path:
+    """Atomically write the fleet user unit and reload systemd if available."""
+    if len(unit_name) > 255 or _FLEET_UNIT_NAME_RE.fullmatch(unit_name) is None:
+        raise ValueError(f"invalid systemd unit name: {unit_name!r}")
+    target_dir = unit_dir if unit_dir is not None else Path.home() / ".config/systemd/user"
+    content = render_fleet_systemd_unit(
+        config, python_executable=python_executable, env_file=env_file
+    )
+    return _write_unit(content, target_dir, unit_name, runner)
+
+
+def format_tailscale_serve_instructions(config: DashboardConfig, *, https_port: int = 8443) -> str:
+    """Return a concise operator snippet exposing the loopback fleet dashboard."""
+    return (
+        "Run these commands on the fleet host to configure Tailscale Serve.\n"
+        f"  tailscale serve --bg --https={https_port} http://127.0.0.1:{config.port}\n"
+        "  tailscale serve status\n"
+        "Re-run your --install-fleet-systemd command with this option, using the DNS name\n"
+        "shown by tailscale serve status.\n"
+        "  --allowed-hosts '<tailnet-dns-name>'\n"
+        "Keep any existing hosts in the comma-separated list, then restart the fleet service.\n"
+    )
 
 
 def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = None) -> int:
@@ -257,7 +503,22 @@ def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = N
         print(path)
         return 0
 
-    server = create_server(config)
+    if args.print_fleet_systemd_unit or args.install_fleet_systemd:
+        try:
+            if args.print_fleet_systemd_unit:
+                print(render_fleet_systemd_unit(config), end="")
+                return 0
+            path = install_fleet_systemd_unit(config, unit_name=args.fleet_unit_name)
+        except ValueError as exc:
+            parser.error(str(exc))
+        except SystemdReloadError as exc:
+            print(exc, file=sys.stderr)
+            return 1
+        print(path)
+        print(format_tailscale_serve_instructions(config), end="")
+        return 0
+
+    server = create_fleet_server(config) if config.fleet_mode else create_server(config)
 
     def _stop(_signum: int, _frame: FrameType | None) -> None:
         threading.Thread(target=server.shutdown, daemon=True).start()
