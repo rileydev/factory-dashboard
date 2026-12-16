@@ -33,7 +33,7 @@ STUB_PID=""
 DASH_PID=""
 cleanup() {
   local pid
-  for pid in "$DASH_PID" "$STUB_PID"; do
+  for pid in "$DASH_PID" "$STUB_PID" "${FLEET_PID:-}"; do
     if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
       kill "$pid" 2>/dev/null || true
       wait "$pid" 2>/dev/null || true
@@ -167,7 +167,135 @@ for _ in range(50):
 raise SystemExit("factory_dashboard failed to become ready")
 PY
 
-BASE_URL="http://127.0.0.1:$DASH_PORT" OUT_DIR="$OUT_DIR" node - <<'NODE'
+FLEET_PORT=""
+FLEET_PID=""
+if [ -f "$REPO_DIR/src/factory_dashboard/static/fleet.html" ]; then
+  FLEET_PORT=$(python3 - <<'PY'
+import socket
+s = socket.socket(); s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1]); s.close()
+PY
+)
+  python3 -B - "$FLEET_PORT" "$REPO_DIR/src/factory_dashboard/static" >"$TMP_DIR/fleet-stub.log" 2>&1 <<'PY' &
+import datetime as dt, http.server, json, pathlib, sys
+port = int(sys.argv[1])
+static_dir = pathlib.Path(sys.argv[2])
+now = dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+SNAPSHOT = {
+    "schema_version": "factory-dashboard.fleet.v1",
+    "generated_utc": now,
+    "coder_url": "https://personal-coder.tail45687c.ts.net",
+    "discovery_source": "static",
+    "discovery_error": "",
+    "aggregates": {
+        "total_factories": 3, "running_factories": 2, "paused_factories": 0,
+        "stopped_factories": 1, "unavailable_factories": 0, "total_active_builders": 5,
+        "total_open_prs": 3, "total_blocker_alerts": 1, "total_beads_factory_ready": 4,
+        "total_beads_in_progress": 5, "total_beads_blocked": 1,
+        "combined_spend_usd": 78.05, "combined_max_budget_usd": 150.0,
+        "combined_remaining_usd": 71.95, "combined_utilization_pct": 52.0,
+        "hotspots": ["countyzoning: swap 62%"],
+    },
+    "alerts": [{
+        "workspace_slug": "countyzoning", "repo_slug": "rileydev/countyzoning",
+        "pr_number": 340, "bead_id": "mzai-9a1", "title": "Rehearse staging snapshot import",
+        "pr_url": "https://github.com/rileydev/countyzoning/pull/340",
+        "app_url": "https://personal-coder.tail45687c.ts.net/@harold/countyzoning.main/apps/factory-dashboard/",
+        "has_external_blocker": True, "has_needs_owner": True,
+        "mergify_state": "none", "ci_state": "passed", "updated_at": now,
+    }],
+    "workspaces": [
+        {
+            "slug": "factory-dashboard", "owner": "harold", "workspace_name": "factory-dashboard",
+            "workspace_id": "ws-fd", "repo_slug": "rileydev/factory-dashboard",
+            "app_url": "https://personal-coder.tail45687c.ts.net/@harold/factory-dashboard.main/apps/factory-dashboard/",
+            "source": "coder", "reachable": True, "status": "running", "drain_state": "running",
+            "stale": False, "paused": False, "active_builders": 3, "workers_configured": 3,
+            "open_prs": 2, "blocker_prs": 0, "beads_ready": 2, "beads_factory_ready": 2,
+            "beads_in_progress": 3, "beads_blocked": 0, "beads_closed": 9, "beads_total": 14,
+            "beads_merged_session": 6, "spend_usd": 36.65, "max_budget_usd": 100.0,
+            "remaining_usd": 63.35, "utilization_pct": 36.65, "key_alias": "personal-factory-dashboard",
+            "cpu_pct": 24.5, "mem_used_mb": 3410.0, "mem_limit_mb": 16384.0, "mem_avail_mb": 12974.0,
+            "mem_pct": 20.8, "swap_used_mb": 512.0, "swap_limit_mb": 8192.0, "swap_pct": 6.25,
+            "memory_pressure": False, "generated_utc": now, "checked_utc": now, "error": "",
+        },
+        {
+            "slug": "countyzoning", "owner": "harold", "workspace_name": "countyzoning",
+            "workspace_id": "ws-cz", "repo_slug": "rileydev/countyzoning",
+            "app_url": "https://personal-coder.tail45687c.ts.net/@harold/countyzoning.main/apps/factory-dashboard/",
+            "source": "coder", "reachable": True, "status": "running", "drain_state": "running",
+            "stale": False, "paused": False, "active_builders": 2, "workers_configured": 3,
+            "open_prs": 1, "blocker_prs": 1, "beads_ready": 2, "beads_factory_ready": 2,
+            "beads_in_progress": 2, "beads_blocked": 1, "beads_closed": 12, "beads_total": 17,
+            "beads_merged_session": 4, "spend_usd": 41.40, "max_budget_usd": 50.0,
+            "remaining_usd": 8.60, "utilization_pct": 82.8, "key_alias": "personal-countyzoning",
+            "cpu_pct": 61.2, "mem_used_mb": 11200.0, "mem_limit_mb": 16384.0, "mem_avail_mb": 5184.0,
+            "mem_pct": 68.4, "swap_used_mb": 5080.0, "swap_limit_mb": 8192.0, "swap_pct": 62.0,
+            "memory_pressure": True, "generated_utc": now, "checked_utc": now, "error": "",
+        },
+        {
+            "slug": "hta-eval-workbench", "owner": "harold", "workspace_name": "hta-eval-workbench",
+            "workspace_id": "ws-ew", "repo_slug": "rileydev/hta-eval-workbench",
+            "app_url": "https://personal-coder.tail45687c.ts.net/@harold/hta-eval-workbench.main/apps/factory-dashboard/",
+            "source": "coder", "reachable": False, "status": "stopped", "drain_state": "stopped",
+            "stale": False, "paused": False, "active_builders": 0, "workers_configured": 0,
+            "open_prs": 0, "blocker_prs": 0, "beads_ready": 0, "beads_factory_ready": 0,
+            "beads_in_progress": 0, "beads_blocked": 0, "beads_closed": 0, "beads_total": 0,
+            "beads_merged_session": 0, "spend_usd": None, "max_budget_usd": None,
+            "remaining_usd": None, "utilization_pct": None, "key_alias": "",
+            "cpu_pct": None, "mem_used_mb": None, "mem_limit_mb": None, "mem_avail_mb": None,
+            "mem_pct": None, "swap_used_mb": None, "swap_limit_mb": None, "swap_pct": None,
+            "memory_pressure": False, "generated_utc": "", "checked_utc": now, "error": "workspace stopped",
+        },
+    ],
+}
+REVIEWS = {"reviews": [{"bead_id": "fd-102", "round_num": 1, "chair": "chair1-astra", "verdict": "APPROVE", "ts_utc": now, "p0_count": 0, "p1_count": 0, "p2_count": 0, "filename": "round-1-chair1-astra.md"}]}
+LOGS = {"available": True, "entries": [{"ts_utc": now, "level": "INFO", "bead_id": "fd-101", "message": "Claimed builder-1", "raw": f"[{now}] [fd-101] Claimed builder-1"}], "next_offset": 40, "truncated": False, "error": ""}
+
+class H(http.server.BaseHTTPRequestHandler):
+    def _send(self, code, ctype, data):
+        self.send_response(code); self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path in ("/", "/fleet", "/fleet/"):
+            html = (static_dir / "fleet.html").read_text(encoding="utf-8").replace("{{BASE_PATH}}", "")
+            self._send(200, "text/html; charset=utf-8", html.encode())
+        elif path.startswith("/static/"):
+            fn = path[len("/static/"):]
+            f = static_dir / fn
+            if f.is_file():
+                ct = "text/css; charset=utf-8" if fn.endswith(".css") else ("application/javascript; charset=utf-8" if fn.endswith(".js") else "application/octet-stream")
+                self._send(200, ct, f.read_bytes())
+            else:
+                self._send(404, "text/plain", b"not found")
+        elif path == "/api/fleet/snapshot":
+            self._send(200, "application/json", json.dumps(SNAPSHOT).encode())
+        elif path.endswith("/reviews"):
+            self._send(200, "application/json", json.dumps(REVIEWS).encode())
+        elif "/logs/stream" in path:
+            self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.send_header("Cache-Control", "no-cache"); self.end_headers()
+            self.wfile.write(b": keepalive\n\n")
+        elif path.endswith("/logs"):
+            self._send(200, "application/json", json.dumps(LOGS).encode())
+        else:
+            self._send(200, "application/json", b"{}")
+    def log_message(self, *a): pass
+
+http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+PY
+  FLEET_PID=$!
+  python3 - "$FLEET_PORT" <<'PY'
+import sys, time, urllib.request
+for _ in range(30):
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{sys.argv[1]}/api/fleet/snapshot", timeout=1) as r:
+            if r.status == 200: sys.exit(0)
+    except Exception:
+        time.sleep(0.1)
+PY
+fi
+
+FLEET_URL="${FLEET_PORT:+http://127.0.0.1:$FLEET_PORT}" BASE_URL="http://127.0.0.1:$DASH_PORT" OUT_DIR="$OUT_DIR" node - <<'NODE'
 const fs = require("fs");
 const path = require("path");
 const { chromium } = require("playwright");
@@ -228,6 +356,48 @@ const AxeBuilder = require("@axe-core/playwright").default;
         page_errors: pageErrors,
         axe_violations: axeViolations,
       });
+    }
+    const fleetUrl = process.env.FLEET_URL || "";
+    if (fleetUrl) {
+      for (const vp of viewports) {
+        const ctx = await browser.newContext({ viewport: { width: vp.width, height: vp.height } });
+        const page = await ctx.newPage();
+        const consoleErrors = [];
+        const pageErrors = [];
+        page.on("console", (m) => { if (m.type() === "error") consoleErrors.push(m.text()); });
+        page.on("pageerror", (e) => pageErrors.push(String(e)));
+
+        await page.goto(fleetUrl + "/", { waitUntil: "domcontentloaded", timeout: 15000 });
+        await page.waitForFunction(() => (document.body.innerText || "").includes("factory-dashboard"), { timeout: 10000 }).catch(() => {});
+        await page.waitForTimeout(400);
+
+        const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
+        if (overflow) consoleErrors.push(`horizontal_overflow:fleet_${vp.name}`);
+
+        const axeRes = await new AxeBuilder({ page }).analyze();
+        const axeViolations = (axeRes.violations || []).map((v) => ({
+          id: v.id,
+          impact: v.impact || "serious",
+          description: v.description || v.help || v.id,
+          nodes: (v.nodes || []).length,
+        }));
+        const shotPath = path.join(outDir, "fleet-" + vp.file);
+        await page.screenshot({ path: shotPath, fullPage: true });
+        await ctx.close();
+
+        if (consoleErrors.length || pageErrors.length || axeViolations.some((v) => !v.impact || v.impact === "critical" || v.impact === "serious")) {
+          hasFail = true;
+        }
+        captures.push({
+          route: "/fleet",
+          viewport: `${vp.width}x${vp.height}`,
+          label: `Fleet ${vp.label}`,
+          screenshot_path: shotPath,
+          console_errors: consoleErrors,
+          page_errors: pageErrors,
+          axe_violations: axeViolations,
+        });
+      }
     }
   } finally {
     await browser.close();
