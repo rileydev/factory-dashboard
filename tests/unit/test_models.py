@@ -49,7 +49,7 @@ from factory_dashboard.models import (
 
 
 def test_version_and_schema_constants() -> None:
-    assert __version__ == "0.2.0"
+    assert __version__ == "0.3.0"
     assert SNAPSHOT_SCHEMA_VERSION == "factory-dashboard.snapshot.v1"
     assert FLEET_SCHEMA_VERSION == "factory-dashboard.fleet.v1"
     assert WORKSPACE_SLUG_RE.pattern == r"^[a-z0-9][a-z0-9-]{0,63}$"
