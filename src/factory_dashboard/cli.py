@@ -100,6 +100,15 @@ def _pick(cli: Any, env: Mapping[str, str], key: str, default: Any) -> Any:
     return default
 
 
+def _validated_coder_url(raw: str) -> str:
+    if not raw:
+        return ""
+    url = normalize_coder_url(raw)
+    if not url:
+        raise ValueError("invalid Coder URL in --coder-url or CODER_URL")
+    return url
+
+
 def _read_drain_repo_slug(state_dir: Path) -> str:
     try:
         dir_fd = os.open(state_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -167,6 +176,7 @@ def resolve_config(
         port = int(port)
     except (TypeError, ValueError):
         raise ValueError(f"invalid port: {port!r}") from None
+    coder_url = _validated_coder_url(_pick(args.coder_url, env, "CODER_URL", base.coder_url))
     beads = _pick(args.beads_dir, env, "GC_PROD_BEADS_DIR", None)
     hosts_raw = _pick(args.allowed_hosts, env, "FACTORY_DASHBOARD_ALLOWED_HOSTS", "")
     hosts = tuple(h.strip() for h in str(hosts_raw).split(",") if h.strip())
@@ -215,7 +225,7 @@ def resolve_config(
         workspace_name=workspace_name,
         workspace_owner=workspace_owner,
         fleet_mode=fleet,
-        coder_url=_pick(args.coder_url, env, "CODER_URL", ""),
+        coder_url=coder_url,
         coder_token_file=Path(coder_token_file) if coder_token_file else None,
         coder_workspace_query=_pick(
             args.coder_workspace_query, env, "FACTORY_DASHBOARD_CODER_QUERY", ""
@@ -381,10 +391,7 @@ def render_fleet_systemd_unit(
         "--port",
         str(config.port),
     ]
-    if config.coder_url:
-        coder_url = normalize_coder_url(config.coder_url)
-        if not coder_url:
-            raise ValueError("invalid Coder URL in --coder-url or CODER_URL")
+    if coder_url := _validated_coder_url(config.coder_url):
         argv += ["--coder-url", coder_url]
     if config.coder_token_file is not None:
         argv += ["--coder-token-file", str(Path(config.coder_token_file).absolute())]

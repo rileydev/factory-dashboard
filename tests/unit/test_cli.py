@@ -102,9 +102,11 @@ def test_invalid_env_port_exits(capsys: pytest.CaptureFixture[str]) -> None:
 
 
 def test_dry_run(capsys: pytest.CaptureFixture[str]) -> None:
-    assert cli.main(["--dry-run", "--port", "1111"], env={}) == 0
+    env = {"CODER_URL": "https://coder.example/coder/"}
+    assert cli.main(["--dry-run", "--port", "1111"], env=env) == 0
     data = json.loads(capsys.readouterr().out)
     assert data["config"]["port"] == 1111
+    assert data["config"]["coder_url"] == "https://coder.example/coder"
     assert "allowed_hosts" in data["security_policy"]
 
 
@@ -555,14 +557,14 @@ def test_fleet_flags_and_ports() -> None:
         _args().fleet_unit_name == cli.DEFAULT_FLEET_UNIT_NAME == "factory-fleet-dashboard.service"
     )
     env = {
-        "CODER_URL": "https://coder.example",
+        "CODER_URL": "https://coder.example/coder/",
         "CODER_API_TOKEN_FILE": "/tok",
         "FACTORY_DASHBOARD_CODER_QUERY": "owner:me",
         "FACTORY_DASHBOARD_CODER_APP_SLUG": "app",
         "FACTORY_DASHBOARD_FLEET_TARGETS": "/t.json",
     }
     cfg = cli.resolve_config(_args("--fleet"), env)
-    assert cfg.coder_url == "https://coder.example" and cfg.coder_token_file == Path("/tok")
+    assert cfg.coder_url == "https://coder.example/coder" and cfg.coder_token_file == Path("/tok")
     assert cfg.coder_workspace_query == "owner:me" and cfg.coder_app_slug == "app"
     assert cfg.fleet_targets_file == Path("/t.json")
 
@@ -651,19 +653,29 @@ def test_main_print_fleet_unit(capsys: pytest.CaptureFixture[str]) -> None:
     assert "--fleet" in out and "--port 8375" in out and TOKEN not in out
 
 
-@pytest.mark.parametrize("action", ["--print-fleet-systemd-unit", "--install-fleet-systemd"])
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--dry-run"],
+        ["--fleet", "--dry-run"],
+        ["--fleet"],
+        ["--print-fleet-systemd-unit"],
+        ["--install-fleet-systemd"],
+    ],
+)
 @pytest.mark.parametrize("from_env", [True, False])
-def test_main_fleet_unit_rejects_credential_bearing_url(
+def test_main_rejects_credential_bearing_coder_url(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    action: str,
+    flags: list[str],
     from_env: bool,
 ) -> None:
     monkeypatch.setattr(cli.Path, "home", classmethod(lambda _c: tmp_path))
     monkeypatch.setattr(cli.shutil, "which", lambda _n: None)
+    monkeypatch.setattr(cli, "create_fleet_server", lambda _c: pytest.fail("fleet server started"))
     url = f"https://user:{TOKEN}@coder.example"
-    argv = [action] if from_env else [action, "--coder-url", url]
+    argv = flags if from_env else [*flags, "--coder-url", url]
     env = {"CODER_URL": url} if from_env else {}
     with pytest.raises(SystemExit) as exc:
         cli.main(argv, env=env)
@@ -673,6 +685,13 @@ def test_main_fleet_unit_rejects_credential_bearing_url(
     assert "invalid Coder URL" in result.err
     assert TOKEN not in result.err
     assert list(tmp_path.iterdir()) == []
+
+
+def test_render_fleet_unit_rejects_credential_bearing_coder_url() -> None:
+    config = replace(_fleet_cfg(), coder_url=f"https://user:{TOKEN}@coder.example")
+    with pytest.raises(ValueError, match="invalid Coder URL") as exc:
+        cli.render_fleet_systemd_unit(config)
+    assert TOKEN not in str(exc.value)
 
 
 def test_main_install_fleet(
@@ -720,8 +739,10 @@ def test_main_dispatches_to_fleet_server(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setattr(
         cli.signal, "signal", lambda sig, handler: server.handlers.__setitem__(sig, handler)
     )
-    assert cli.main(["--fleet"], env={}) == 0
+    flags = ["--fleet", "--coder-url", "https://coder.example/coder/"]
+    assert cli.main(flags, env={"CODER_URL": "https://ignored.example"}) == 0
     assert seen[0].fleet_mode and seen[0].port == 8375
+    assert seen[0].coder_url == "https://coder.example/coder"
     assert server.shutdown_called and server.closed
 
 
