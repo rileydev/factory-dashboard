@@ -1,0 +1,26 @@
+{
+  "captures": [
+    {
+      "route": "/",
+      "viewport": "1440x900",
+      "label": "Desktop",
+      "screenshot_path": "desktop.png",
+      "sha256": "b46112b87142927da073047fd776281080cbe50f44bb7c24cb4fa5ebe8066865",
+      "size_bytes": 197205,
+      "console_errors": [],
+      "page_errors": [],
+      "axe_violations": []
+    },
+    {
+      "route": "/",
+      "viewport": "390x844",
+      "label": "Mobile",
+      "screenshot_path": "mobile.png",
+      "sha256": "a15fe957a3282960ae8a0b4ce6aed8293b726dbe9a90810ba036c234b07007b6",
+      "size_bytes": 238177,
+      "console_errors": [],
+      "page_errors": [],
+      "axe_violations": []
+    }
+  ]
+}

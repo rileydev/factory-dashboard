@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "verdict": "PASS",
+  "deterministic_ok": true,
+  "vlm_verdict": "PASS",
+  "model": "gpt-6.2-astra",
+  "bead_id": "fd-nkw",
+  "ts_utc": "2026-12-16T04:28:18Z",
+  "totals": {
+    "captures": 2,
+    "console_errors": 0,
+    "page_errors": 0,
+    "axe_blocking": 0,
+    "axe_warnings": 0
+  },
+  "captures": [
+    {
+      "index": 1,
+      "route": "/",
+      "viewport": "1440x900",
+      "label": "Desktop",
+      "file": "desktop.png",
+      "sha256": "b46112b87142927da073047fd776281080cbe50f44bb7c24cb4fa5ebe8066865",
+      "size_bytes": 197205,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    },
+    {
+      "index": 2,
+      "route": "/",
+      "viewport": "390x844",
+      "label": "Mobile",
+      "file": "mobile.png",
+      "sha256": "a15fe957a3282960ae8a0b4ce6aed8293b726dbe9a90810ba036c234b07007b6",
+      "size_bytes": 238177,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    }
+  ],
+  "defects": [],
+  "summary": "Both captures render cleanly: desktop tables reflow into readable mobile cards, and no controls appear clipped or overlapping. Both show numeric CPU readings, so the “sampling…” fallback is not exercised.",
+  "summary_md": "### Visual Judge Verdict: **PASS**\n- **Deterministic:** `PASS` | **VLM (`gpt-6.2-astra`):** `PASS` | **Captures:** `2` (console: `0`, page: `0`, axe-blocking: `0`, axe-warnings: `0`)\n- **Summary:** Both captures render cleanly: desktop tables reflow into readable mobile cards, and no controls appear clipped or overlapping. Both show numeric CPU readings, so the “sampling…” fallback is not exercised."
+}
