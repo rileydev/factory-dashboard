@@ -10,6 +10,7 @@ import socket
 import stat
 import threading
 from collections.abc import Iterator
+from contextvars import ContextVar
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -38,6 +39,7 @@ from factory_dashboard.models import (
     PRFeedSnapshot,
     SystemTelemetry,
     WorkspaceIdentity,
+    parse_coder_base_path,
     utc_now,
 )
 from factory_dashboard.pr_reviews import PRReviewsService, validate_bead_id
@@ -132,6 +134,8 @@ class DashboardApp:
         self.static_dir = (
             static_dir if static_dir is not None else Path(__file__).resolve().parent / "static"
         )
+        self._latest_drain_slug = ""
+        self._snapshot_drain_slug: ContextVar[str] = ContextVar("snapshot_drain_slug")
         self.pr_service = (
             pr_service
             if pr_service is not None
@@ -141,6 +145,7 @@ class DashboardApp:
                 branch_prefix=config.branch_prefix,
                 advisory_status_contexts=config.advisory_status_contexts,
                 cache_ttl_s=config.pr_cache_ttl_s,
+                slug_provider=self._drain_repo_slug,
             )
         )
         self.telemetry_service = (
@@ -156,6 +161,8 @@ class DashboardApp:
             )
         )
         self.shutdown_event = threading.Event()
+        if telemetry_service is None or type(telemetry_service) is TelemetryService:
+            self.telemetry_service.warm_prime(stop_event=self.shutdown_event)
         self._sse_lock = threading.Lock()
         self._sse_connections: set[socket.socket] = set()
 
@@ -183,26 +190,35 @@ class DashboardApp:
                 except OSError:
                     pass
 
+    def _drain_repo_slug(self) -> str:
+        return self._snapshot_drain_slug.get(self._latest_drain_slug)
+
     def build_snapshot(self) -> FleetSnapshot:
         """Collect each section independently and preserve unavailable sections."""
         config = self.config
-        workspace = WorkspaceIdentity(
-            workspace_id=config.workspace_id,
-            workspace_name=config.workspace_name,
-            owner=config.workspace_owner,
-            hostname=socket.gethostname(),
-            repo_slug=config.repo_slug,
-            state_dir=str(config.state_dir),
-        )
         # Exception messages from collectors can contain local paths or credentials.
         try:
             drain = read_drain_snapshot(config.state_dir)
         except Exception:
             drain = DrainSnapshot(state="error", error="Drain state collection failed")
+        self._latest_drain_slug = drain.repo_slug
+        inferred_owner, inferred_name = parse_coder_base_path(config.base_path)
+        workspace = WorkspaceIdentity(
+            workspace_id=config.workspace_id,
+            workspace_name=config.workspace_name or inferred_name or socket.gethostname(),
+            owner=config.workspace_owner or inferred_owner,
+            hostname=socket.gethostname(),
+            repo_slug=config.repo_slug or drain.repo_slug,
+            state_dir=str(config.state_dir),
+        )
+        # Concurrent HTTP and SSE requests each join PRs to their own drain snapshot.
+        drain_slug_token = self._snapshot_drain_slug.set(drain.repo_slug)
         try:
             prs = self.pr_service.get_snapshot(drain)
         except Exception:
             prs = PRFeedSnapshot(repo_slug=config.repo_slug, error="PR feed collection failed")
+        finally:
+            self._snapshot_drain_slug.reset(drain_slug_token)
         try:
             beads = self.telemetry_service.get_beads_backlog()
         except Exception:
