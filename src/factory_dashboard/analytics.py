@@ -178,18 +178,21 @@ class _Run:
     has_override: bool
 
 
+def _run_completion(entry: JsonObject) -> tuple[dt.datetime | None, str]:
+    """Use the explicit completion timestamp, falling back to the legacy timestamp."""
+    end_ts = _text(entry.get("end_ts"))
+    ts = _parse_ts(end_ts)
+    if ts is not None:
+        return ts, end_ts
+    ts_utc = _text(entry.get("ts_utc"))
+    return _parse_ts(ts_utc), ts_utc or end_ts
+
+
 def _to_run(entry: JsonObject) -> _Run | None:
     bead_id = _text(entry.get("bead_id"))
     if not bead_id:
         return None
-    end_ts = _text(entry.get("end_ts"))
-    ts = _parse_ts(end_ts)
-    if ts is not None:
-        ts_utc = end_ts
-    else:
-        ts_utc = _text(entry.get("ts_utc"))
-        ts = _parse_ts(ts_utc)
-        ts_utc = ts_utc or end_ts
+    ts, ts_utc = _run_completion(entry)
     exact = _number(entry.get("exact_cost_usd"))
     raw = _number(entry.get("cost_usd"))
     wall = _number(entry.get("wall_s"))
@@ -331,8 +334,8 @@ def load_beads_via_bd(
     repo_dir: Path | None = None,
     beads_dir: Path | None = None,
     timeout_s: float = 20.0,
-) -> list[object]:
-    """Read-only ``bd list --all --limit 0 --json``; ``[]`` on any failure.
+) -> list[object] | None:
+    """Read-only ``bd list --all --limit 0 --json``; ``None`` on failure.
 
     Mirrors the backlog reader's project selection (cwd=repo_dir, BEADS_DIR
     set from config and never inherited) and response parsing.
@@ -353,10 +356,10 @@ def load_beads_via_bd(
             check=False,
         )
         if proc.returncode != 0:
-            return []
+            return None
         return list(_parse_issue_list(proc.stdout))
     except (OSError, ValueError, TypeError, subprocess.SubprocessError):
-        return []
+        return None
 
 
 # --------------------------------------------------------------------- rollups
@@ -544,7 +547,7 @@ class AnalyticsEngine:
         now: Callable[[], dt.datetime] | None = None,
     ) -> None:
         self._runs_path = runs_path
-        self._beads_loader = beads_loader or (lambda: load_beads_via_bd(repo_dir, beads_dir))
+        self._beads_loader = beads_loader or (lambda: load_beads_via_bd(repo_dir, beads_dir) or [])
         self._spend_loader = litellm_spend_loader
         self._project_slug = project_slug
         self._ttl = cache_ttl_s

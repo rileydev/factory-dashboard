@@ -46,6 +46,7 @@ from factory_dashboard.security import (
     rewrite_location_header,
     validate_host_headers,
 )
+from factory_dashboard.server import OUTCOMES_CSV_VIEWS, outcomes_csv, scrub_outcomes
 from factory_dashboard.telemetry import HostTelemetrySampler, scrub_secret
 
 _ALLOWED_METHODS = ("GET", "HEAD", "OPTIONS")
@@ -505,6 +506,10 @@ class _FleetHandler(BaseHTTPRequestHandler):
             self._json(self._app._analytics_data())
         elif path == "/api/fleet/analytics.csv":
             self._analytics_csv(query)
+        elif path == "/api/fleet/outcomes":
+            self._json(scrub_outcomes(self._app.aggregator.get_outcomes()))
+        elif path == "/api/fleet/outcomes.csv":
+            self._outcomes_csv(query)
         elif path == "/api/fleet/events":
             self._serve_stream()
         elif path.startswith("/api/fleet/"):
@@ -513,6 +518,25 @@ class _FleetHandler(BaseHTTPRequestHandler):
             self._not_found()
 
     do_HEAD = do_GET
+
+    def _outcomes_csv(self, query: str) -> None:
+        views = parse_qs(query, keep_blank_values=True).get("view", ["outcomes"])
+        if len(views) != 1 or views[0] not in OUTCOMES_CSV_VIEWS:
+            self._problem(
+                400, "invalid_view", "view must be one of: " + ", ".join(OUTCOMES_CSV_VIEWS)
+            )
+            return
+        view = views[0]
+        data = scrub_outcomes(self._app.aggregator.get_outcomes())
+        self._send_body(
+            200,
+            "text/csv; charset=utf-8",
+            outcomes_csv(data, view),
+            headers=(
+                ("Content-Disposition", f'attachment; filename="fleet-outcomes-{view}.csv"'),
+                ("Cache-Control", "no-store"),
+            ),
+        )
 
     def _analytics_csv(self, query: str) -> None:
         views = parse_qs(query, keep_blank_values=True).get("view", ["projects"])

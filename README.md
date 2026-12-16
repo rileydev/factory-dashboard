@@ -28,6 +28,12 @@ The engine can export task, epic, hourly, daily, and monthly rollups as CSV. See
 
 Use `factory-dashboard --dry-run` to inspect the resolved settings under `telemetry`. See the runbook for environment variables, valid ranges, and systemd configuration. [Telemetry and analytics settings](docs/RUNBOOK.md#telemetry-and-analytics-settings)
 
+## Outcomes Mission Control
+
+Select **Outcomes** on a workspace dashboard or in Fleet Mission Control to see the rolling 30-day scorecard and the **Outcomes & Flow**, **Autonomy & Quality**, **Economics & Mix**, and **Governance** tabs. Fleet shows how many workspaces are reporting, and **Governance** lists coverage by workspace and provides CSV downloads.
+
+The workspace serves JSON at `/api/outcomes` and CSV at `/api/outcomes.csv`. Fleet serves `/api/fleet/outcomes` and `/api/fleet/outcomes.csv`. Both CSV endpoints accept `view=outcomes`, `view=convoys`, or `view=scorecard`. [Outcomes endpoints and troubleshooting](docs/RUNBOOK.md#6-outcomes-mission-control)
+
 ## Local Setup & Verification
 
 ```bash

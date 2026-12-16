@@ -103,7 +103,7 @@ class DashboardConfig(_Serializable):
     fleet_request_timeout_s: float = 5.0
     fleet_max_workers: int = 8
     human_hourly_rate_usd: float = DEFAULT_HUMAN_HOURLY_RATE_USD
-    host_monthly_cost_usd: float = 0.0
+    host_monthly_cost_usd: float | None = None
     github_token_file: Path | None = None
     outcomes_db_path: Path | None = None
 
@@ -698,6 +698,7 @@ class OutcomesSnapshot(_Serializable):
     queue_aging: tuple[QueueAgingBucket, ...] = ()
     config_compliance: ConfigCompliance = field(default_factory=ConfigCompliance)
     wave_babysitting: WaveBabysittingStats = field(default_factory=WaveBabysittingStats)
+    pr_feed_available: bool | None = None
 
 
 # --- Panel 4: Live Log Stream ---

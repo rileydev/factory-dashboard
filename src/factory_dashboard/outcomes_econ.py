@@ -254,13 +254,15 @@ class EconomicsSnapshot:
     c_llm_usd: float
     c_ci_usd: float
     unpriced_ci_jobs: int
-    c_infra_used_usd: float
-    c_infra_idle_tax_usd: float
+    c_infra_used_usd: float | None
+    c_infra_idle_tax_usd: float | None
     c_direct_usd: float
     c_direct_per_bead_usd: float | None
     c_direct_per_convoy_usd: float | None
     c_direct_per_outcome_point_usd: float | None
     c_direct_by_convoy_usd: dict[str, float]
+    c_direct_by_outcome_usd: dict[str, float]
+    c_llm_by_outcome_usd: dict[str, float]
     h_proxy_min: float
     h_proxy_min_per_outcome: float | None
     human_hourly_rate_usd: float
@@ -635,6 +637,8 @@ def build_outcomes_econ(
             other_counts[bucket] += 1
 
     direct_by_convoy: dict[str, float] = dict.fromkeys(sorted(shipped_convoys), 0.0)
+    direct_by_outcome: defaultdict[str, float] = defaultdict(float)
+    llm_by_outcome: defaultdict[str, float] = defaultdict(float)
     cost_by_bucket: dict[InvestmentBucket, float] = dict.fromkeys(INVESTMENT_BUCKETS, 0.0)
 
     def allocate_cash(work_id: str, amount: float) -> None:
@@ -642,6 +646,7 @@ def build_outcomes_econ(
         bucket: InvestmentBucket = "unclassified"
         convoy = beads.parent.get(work_id, "")
         if outcome is not None:
+            direct_by_outcome[outcome.outcome_id] += amount
             bucket = classifications[outcome.outcome_id]
             convoy = outcome.convoy_id or beads.parent.get(outcome.bead_id, "")
             if outcome.originating_convoy_id and (
@@ -660,7 +665,10 @@ def build_outcomes_econ(
         allocate_cash("", c_infra)
     for work_id, group in drain.by_work.items():
         share = _ratio(math.fsum(spend.wall_s for spend in group), wall_s) or 0
-        allocate_cash(work_id, math.fsum(spend.cost for spend in group) + share * c_infra)
+        llm_cost = math.fsum(spend.cost for spend in group)
+        if outcome := by_work.get(work_id):
+            llm_by_outcome[outcome.outcome_id] += llm_cost
+        allocate_cash(work_id, llm_cost + share * c_infra)
 
     rates = runson_rates or {}
     c_ci = 0.0
@@ -795,13 +803,15 @@ def build_outcomes_econ(
         c_llm_usd=c_llm,
         c_ci_usd=c_ci,
         unpriced_ci_jobs=unpriced_ci_jobs,
-        c_infra_used_usd=c_infra,
-        c_infra_idle_tax_usd=idle_tax,
+        c_infra_used_usd=c_infra if infra is not None else None,
+        c_infra_idle_tax_usd=idle_tax if infra is not None else None,
         c_direct_usd=c_direct,
         c_direct_per_bead_usd=_ratio(c_direct, len(shipped_beads)),
         c_direct_per_convoy_usd=unit_cost,
         c_direct_per_outcome_point_usd=_ratio(c_direct, points),
         c_direct_by_convoy_usd=direct_by_convoy,
+        c_direct_by_outcome_usd=dict(direct_by_outcome),
+        c_llm_by_outcome_usd=dict(llm_by_outcome),
         h_proxy_min=h_proxy_min,
         h_proxy_min_per_outcome=_ratio(h_proxy_min, len(shipped)),
         human_hourly_rate_usd=rate,

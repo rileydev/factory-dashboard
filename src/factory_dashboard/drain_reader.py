@@ -29,6 +29,7 @@ from factory_dashboard.models import (
 
 type JsonObject = dict[str, object]
 
+DRAIN_STALE_AFTER_S = 120.0
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _LOG_TIMESTAMP = re.compile(rb"^\[([0-9T:.+Z-]+)\]\s*")
 _WAVE_STOP = re.compile(rb"^STOP \((paused|budget_stop|circuit_breaker_stop)(?=[\s)])")
@@ -240,18 +241,24 @@ def _draft_polish(value: JsonObject) -> tuple[DraftPolishEntry, ...]:
     return tuple(entries)
 
 
-def _run_entries(directory_fd: int, *, require_complete: bool = False) -> Iterator[JsonObject]:
+def _run_entry_rows(directory_fd: int) -> Iterator[JsonObject | None]:
+    """Yield decoded records and mark malformed nonblank rows as gaps."""
+    with _open_file(directory_fd, "drain-runs.jsonl") as stream:
+        for line in stream:
+            entry = _decode_object(line)
+            if entry and _text(entry.get("bead_id")) and _text(entry.get("outcome")):
+                yield entry
+            elif line.strip():
+                yield None
+
+
+def _run_entries(directory_fd: int) -> Iterator[JsonObject]:
     try:
-        with _open_file(directory_fd, "drain-runs.jsonl") as stream:
-            for line in stream:
-                entry = _decode_object(line)
-                if entry and _text(entry.get("bead_id")) and _text(entry.get("outcome")):
-                    yield entry
-                elif require_complete and line.strip():
-                    raise ValueError("Invalid drain run record")
+        for entry in _run_entry_rows(directory_fd):
+            if entry is not None:
+                yield entry
     except OSError:
-        if require_complete:
-            raise
+        return
 
 
 def _run_records(directory_fd: int) -> Iterator[RunRecord]:
@@ -385,7 +392,7 @@ def read_drain_snapshot(
     *,
     now_utc: dt.datetime | None = None,
     pid_alive_fn: Callable[[int], bool] | None = None,
-    stale_after_s: float = 120.0,
+    stale_after_s: float = DRAIN_STALE_AFTER_S,
     max_recent_runs: int = 50,
 ) -> DrainSnapshot:
     """Read the current drain state and summarize its complete run history."""

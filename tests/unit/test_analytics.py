@@ -494,13 +494,15 @@ def test_load_beads_via_bd(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "BEADS_DIR" not in seen["env"]  # type: ignore[operator]
     monkeypatch.setattr(an.subprocess, "run", lambda *a, **k: P(0, '{"issues": [{"id": "y"}]}'))
     assert an.load_beads_via_bd() == [{"id": "y"}]
+    monkeypatch.setattr(an.subprocess, "run", lambda *a, **k: P(0, "[]"))
+    assert an.load_beads_via_bd() == []
     monkeypatch.setattr(an.subprocess, "run", lambda *a, **k: P(1, ""))
-    assert an.load_beads_via_bd() == []
+    assert an.load_beads_via_bd() is None
     monkeypatch.setattr(an.subprocess, "run", lambda *a, **k: P(0, "{}"))
-    assert an.load_beads_via_bd() == []
+    assert an.load_beads_via_bd() is None
 
     def missing(*a: object, **k: object) -> P:
         raise FileNotFoundError
 
     monkeypatch.setattr(an.subprocess, "run", missing)
-    assert an.load_beads_via_bd() == []
+    assert an.load_beads_via_bd() is None

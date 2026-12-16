@@ -482,7 +482,554 @@
     });
   }
 
+  // Outcomes Mission Control is shared by the workspace and Fleet pages.
+  var OUTCOME_VIEWS = [
+    ["flow", "Outcomes & Flow"], ["quality", "Autonomy & Quality"],
+    ["economics", "Economics & Mix"], ["governance", "Governance"],
+  ];
+  var OUTCOME_COLORS = ["#57aaff", "#49caad", "#be9fff", "#d5c167", "#fa9c83", "#8998ac"];
+  var LADDER = ["L0", "L1", "L2", "L3", "L4"];
+  var STAGES = [
+    ["queue_wait", "Queue Wait", "ready_to_claim_queue_wait"],
+    ["build", "Build"], ["local_checks", "Local Checks"], ["visual_qa", "Visual QA"],
+    ["r_lean", "R_lean Review"], ["draft_hold_wait", "Draft-Hold Wait"], ["ci_wait_fix", "CI"],
+    ["merge_queue", "Merge Queue"], ["merge_to_release", "Release"],
+  ];
+
+  function duration(seconds) {
+    if (!Number.isFinite(seconds)) { return "—"; }
+    if (seconds >= 86400) { return (seconds / 86400).toFixed(1) + "d"; }
+    if (seconds >= 3600) { return (seconds / 3600).toFixed(1) + "h"; }
+    if (seconds >= 60) { return (seconds / 60).toFixed(1) + "m"; }
+    return seconds.toFixed(0) + "s";
+  }
+  function dateValue(value) {
+    var date = new Date(value);
+    return value && Number.isFinite(date.getTime()) ? date.toISOString().slice(0, 16).replace("T", " ") + " UTC" : "—";
+  }
+  function list(value) { return Array.isArray(value) ? value : []; }
+  function outcomeCard(parent, title, wide) {
+    var card = el("section", null, "outcomes-card" + (wide ? " outcomes-wide" : ""));
+    card.append(el("h3", title));
+    parent.append(card);
+    return card;
+  }
+  function description(parent, values) {
+    var dl = el("dl");
+    values.forEach(function (pair) { dl.append(el("dt", pair[0]), el("dd", pair[1])); });
+    parent.append(dl);
+  }
+  function outcomeTable(parent, label, columns, rows) {
+    if (!rows.length) {
+      parent.append(el("p", "No " + label.toLowerCase() + " to show.", "muted"));
+      return;
+    }
+    var box = el("div", null, "outcomes-table-scroll");
+    box.tabIndex = 0;
+    box.setAttribute("role", "region");
+    box.setAttribute("aria-label", label);
+    var table = el("table", null, "outcomes-table");
+    var head = el("thead"), headers = el("tr"), body = el("tbody");
+    columns.forEach(function (title) {
+      var th = el("th", title);
+      th.scope = "col";
+      headers.append(th);
+    });
+    head.append(headers);
+    rows.forEach(function (cells) {
+      var row = el("tr");
+      cells.forEach(function (value, index) {
+        var cell = el("td");
+        cell.dataset.label = columns[index];
+        if (value instanceof Node) { cell.append(value); } else { cell.textContent = value ?? "—"; }
+        row.append(cell);
+      });
+      body.append(row);
+    });
+    table.append(head, body);
+    box.append(table);
+    parent.append(box);
+  }
+  function colorKey(color) {
+    var key = el("span", null, "outcomes-key");
+    key.style.backgroundColor = color;
+    key.setAttribute("aria-hidden", "true");
+    return key;
+  }
+  function segmentBar(parent, label, segments, formatter, select, scale) {
+    var total = scale || segments.reduce(function (sum, item) { return sum + Math.max(0, num(item[1])); }, 0);
+    var image = svgEl("svg", { class: "outcomes-chart", viewBox: "0 0 100 12",
+      preserveAspectRatio: "none", role: "img", "aria-label": label });
+    var legend = el("ul", null, "outcomes-legend");
+    var offset = 0;
+    segments.forEach(function (item, i) {
+      var color = item[2] || OUTCOME_COLORS[i % OUTCOME_COLORS.length];
+      var width = total ? Math.max(0, num(item[1])) / total * 100 : 0;
+      if (width) {
+        var rect = svgEl("rect", { x: offset, y: 0, width: width, height: 12, fill: color });
+        if (select) {
+          rect.addEventListener("click", function () { select(item[0]); });
+        }
+        image.append(rect);
+        offset += width;
+      }
+      var li = el("li");
+      var text = item[0] + " " + formatter(item[1]);
+      if (select) {
+        var button = el("button", text);
+        button.type = "button";
+        button.dataset.level = item[0];
+        button.prepend(colorKey(color));
+        button.addEventListener("click", function () { select(item[0]); });
+        li.append(button);
+      } else {
+        li.append(colorKey(color), el("span", text));
+      }
+      legend.append(li);
+    });
+    parent.append(image, legend);
+  }
+
+  function governanceChecks(s) {
+    var a4 = s.retired_model_calls > 0 || (s.a4_config_pct != null && s.a4_config_pct < 100) ? 0
+      : s.retired_model_calls === 0 && s.a4_config_pct === 100 ? 100 : null;
+    return [
+      ["RunsOn", percent(s.runson_runtime_pct), s.runson_runtime_pct == null ? null : s.runson_runtime_pct >= 100],
+      ["GitHub-hosted min", fmt(s.gh_hosted_minutes, 1), s.gh_hosted_minutes == null ? null : s.gh_hosted_minutes === 0],
+      ["Protected paths", percent(s.protected_path_pct), s.protected_path_pct == null ? null : s.protected_path_pct >= 100],
+      ["Secrets", fmt(s.secret_leaks), s.secret_leaks == null ? null : s.secret_leaks === 0],
+      ["A4 policy", percent(a4), a4 == null ? null : a4 === 100],
+      ["Socket", percent(s.socket_clean_pct), s.socket_clean_pct == null ? null : s.socket_clean_pct >= 100],
+      ["Chair skew", fmt(s.chair_skew, 2), s.chair_skew == null ? null : s.chair_skew < 0.70],
+    ];
+  }
+  function governanceStrip(parent, governance) {
+    var strip = el("div", null, "outcomes-lights");
+    strip.setAttribute("role", "group");
+    strip.setAttribute("aria-label", "Governance traffic lights");
+    governanceChecks(governance).forEach(function (entry) {
+      var status = entry[2] === null ? "Unavailable" : entry[2] ? "Pass" : "Breach";
+      strip.append(badge(entry[0] + " " + entry[1] + " · " + status,
+        entry[2] === null ? "muted" : entry[2] ? "ok" : "bad"));
+    });
+    parent.append(strip);
+  }
+  function guardrails(s) {
+    return [
+      [s.autonomy?.gate_relaxed === true, "GATE_RELAXED", "quality"],
+      [s.economics?.fragmentation_warning === true, "BEAD_FRAGMENTATION_WARNING", "economics"],
+      [s.investment?.treadmill_alert === true, "TREADMILL_ALERT", "economics"],
+      [s.governance?.gh_hosted_minutes > 0, "GH_HOSTED_MIN > 0", "governance"],
+      [s.governance?.chair_skew >= 0.70, "CHAIR_SKEW ≥ 0.70", "governance"],
+      [s.governance?.secret_leaks > 0, "SECRET_LEAKS > 0", "governance"],
+      [s.governance?.protected_path_pct < 100 && s.governance?.protected_path_pct != null,
+        "Protected-path breach", "governance"],
+    ];
+  }
+  function renderScorecard(data, select) {
+    var root = $("outcomes-scorecard");
+    clear(root);
+    var s = data.scorecard || {};
+    var speed = s.speed || {}, quality = s.quality || {}, autonomy = s.autonomy || {};
+    var econ = s.economics || {}, mix = s.investment || {}, cap = s.capacity || {};
+    var convoyLead = list(data.stage_funnel).find(function (r) { return r.stage_name === "convoy_lead_time"; });
+    var intro = el("div", null, "outcomes-intro");
+    intro.append(el("h3", "Executive Outcome Scorecard"), badge(
+      "Binding constraint · " + (cap.binding_constraint || "Unavailable"),
+      !cap.binding_constraint ? "muted" : cap.binding_constraint === "HEALTHY" ? "ok" : "warn"
+    ));
+    var kpis = el("div", null, "outcomes-kpis");
+    var deleted = list(data.outcomes).filter(function (r) { return r.test_del_warning != null; });
+    var descoped = list(data.convoys).reduce(function (total, row) { return total + num(row.descoped); }, 0);
+    [
+      ["Speed · E2E p50 / p90", duration(speed.bead_lead_p50_s) + " / " + duration(speed.bead_lead_p90_s),
+        "Convoy p50 " + duration(convoyLead?.p50_s) + " · Flow efficiency " + percent(speed.flow_efficiency_pct)],
+      ["Quality · CFR 30d agent / human", percent(quality.cfr_30d_agent_pct) + " / " + percent(quality.cfr_30d_human_pct),
+        "PR survival " + percent(quality.pr_survival_30d_pct) + " · Mature sample n=" + fmt(quality.matured_n) +
+        " · Test deletion " + (deleted.length ? deleted.filter(function (r) { return r.test_del_warning; }).length : "—")],
+      ["Autonomy · TAR / QAR", percent(autonomy.tar_pct) + " / " + percent(autonomy.qar_30d_pct),
+        "Manual-line " + percent(autonomy.manual_line_share_pct) + " · " +
+        (autonomy.gate_relaxed ? "Gate relaxation detected" : "No gate relaxation reported")],
+      ["Economics · C_direct / H_proxy", money(econ.c_direct_per_outcome_usd) + " / " +
+        (econ.h_proxy_min_per_outcome == null ? "—" : fmt(econ.h_proxy_min_per_outcome, 1) + "m"),
+        money(econ.c_direct_per_convoy_usd) + " per convoy · Rework " +
+        (econ.rework_multiplier == null ? "—" : fmt(econ.rework_multiplier, 2) + "×") +
+        " · Unattributed " + percent(econ.unattributed_spend_pct)],
+      ["Investment · Features", percent(mix.features_pct),
+        "Unclassified " + percent(mix.unclassified_pct) + " · Product maintenance " + percent(mix.prod_maint_pct)],
+      ["Predictability · Convoy Say/Do", percent(cap.convoy_say_do_pct),
+        "Scope creep " + percent(cap.scope_creep_pct) + " · Descoped " +
+        (data.details_truncated ? "—" : descoped)],
+    ].forEach(function (row) {
+      var card = el("div", null, "outcomes-kpi");
+      card.append(el("span", row[0]), el("strong", row[1]), el("small", row[2]));
+      kpis.append(card);
+    });
+    root.append(intro, kpis);
+    governanceStrip(root, s.governance || {});
+    var allRails = [s].concat(list(data.workspaces).map(function (w) { return w.scorecard || {}; }));
+    var active = new Map();
+    allRails.forEach(function (card) {
+      guardrails(card).forEach(function (rail) { if (rail[0]) { active.set(rail[1], rail[2]); } });
+    });
+    if (active.size) {
+      var banner = el("div", null, "outcomes-guardrail");
+      banner.append(el("strong", "Guardrail breach"));
+      active.forEach(function (view, label) {
+        var link = el("a", label);
+        link.href = "#outcomes-view-" + view;
+        link.addEventListener("click", function (event) { event.preventDefault(); select(view, true); });
+        banner.append(link);
+      });
+      root.append(banner);
+    }
+  }
+
+  function utilizationChart(parent, history) {
+    if (!history.some(function (r) {
+      return [r.busy_util_pct, r.starvation_pct, r.ready_backlog].some(Number.isFinite);
+    })) {
+      parent.append(el("p", "Waiting for worker and backlog samples.", "muted"));
+      return;
+    }
+    var chart = svgEl("svg", { class: "outcomes-spark", viewBox: "0 0 300 76",
+      preserveAspectRatio: "none", role: "img", "aria-label": "Recent utilization, starvation, and ready backlog" });
+    var legend = el("ul", null, "outcomes-legend");
+    var backlogMax = Math.max(1, ...history.map(function (r) { return num(r.ready_backlog); }));
+    var end = Date.parse(history[history.length - 1].ts_utc);
+    var start = Math.max(Date.parse(history[0].ts_utc), end - 3600000);
+    var span = Math.max(1, end - start);
+    [["Busy", "busy_util_pct", 100, percent], ["Conflict/RAM starvation", "starvation_pct", 100, percent],
+      ["Ready backlog", "ready_backlog", backlogMax, fmt]].forEach(function (series, index) {
+      var points = [], color = OUTCOME_COLORS[index], last, previous;
+      function draw() {
+        if (points.length > 1) { chart.append(svgEl("polyline", { points: points.join(" "), stroke: color })); }
+        if (points.length === 1) {
+          var xy = points[0].split(",");
+          chart.append(svgEl("circle", { cx: xy[0], cy: xy[1], r: 2, fill: color }));
+        }
+        points = [];
+      }
+      history.forEach(function (row) {
+        var value = row[series[1]], ts = Date.parse(row.ts_utc);
+        if (!Number.isFinite(value) || !Number.isFinite(ts) || ts < start) { draw(); return; }
+        if (previous != null && ts - previous > 60000) { draw(); }
+        var x = end === start ? 298 : 2 + 296 * (ts - start) / span;
+        points.push(x.toFixed(2) + "," + (73 - 70 * value / series[2]).toFixed(2));
+        last = value;
+        previous = ts;
+      });
+      draw();
+      var item = el("li");
+      item.append(colorKey(color), el("span", series[0] + " " + series[3](last)));
+      legend.append(item);
+    });
+    parent.append(chart, legend, el("p", "Last hour · percentages share a 0–100 scale. Backlog uses its own count scale.", "muted"));
+  }
+  function renderFlow(root, data) {
+    var stages = new Map(list(data.stage_funnel).map(function (s) { return [s.stage_name, s]; }));
+    var funnel = outcomeCard(root, "Stage funnel", true);
+    var exact = STAGES.some(function (row) {
+      return row[0] !== "queue_wait" && stages.get(row[0])?.p50_s != null;
+    });
+    ["p50", "p90"].forEach(function (quantile) {
+      funnel.append(el("h4", quantile + " stage share"));
+      var rows = STAGES.map(function (row) {
+        return [row[1], (stages.get(row[0]) || stages.get(row[2]))?.[quantile + "_s"]];
+      });
+      if (!exact) { rows.push(["Active delivery (coarse)", stages.get("active_delivery_cycle")?.[quantile + "_s"]]); }
+      var max = Math.max(0, ...rows.map(function (r) { return num(r[1]); }));
+      var marked = false;
+      rows.forEach(function (r, i) {
+        if (max && !marked && r[1] === max) { r[2] = "#f1b54b"; marked = true; }
+        else { r[2] = OUTCOME_COLORS[i % OUTCOME_COLORS.length]; }
+      });
+      segmentBar(funnel, quantile + " stage duration shares", rows, duration);
+    });
+    if (!exact) { funnel.append(el("p", "Local timing measures queue wait and active delivery. Individual delivery stages appear when measured.", "muted")); }
+
+    var queue = outcomeCard(root, "Live queue aging", true);
+    var buckets = new Map(list(data.queue_aging).map(function (q) { return [q.queue, q]; }));
+    outcomeTable(queue, "Live queues", ["Queue", "Depth", "Oldest", "PRs"], [
+      ["ready_backlog", "Ready backlog"], ["draft_hold", "Draft hold"], ["human_review", "Human review / needs-owner"],
+      ["ci_merge_queue", "CI / Mergify"],
+    ].map(function (item) {
+      var q = buckets.get(item[0]) || {};
+      var title = el("span", item[1]), links = el("span", null, "outcomes-pr-links");
+      if (item[0] === "draft_hold" && (buckets.has("auto_polishing") || buckets.has("exhausted_or_blocked"))) {
+        title.append(el("small", " · Auto " + fmt(buckets.get("auto_polishing")?.depth) +
+          " · Exhausted / blocked " + fmt(buckets.get("exhausted_or_blocked")?.depth), "muted"));
+      }
+      list(q.pr_urls).slice(0, 12).forEach(function (url) {
+        var match = typeof url === "string" && url.match(/\/pull\/(\d+)(?:[/?#]|$)/);
+        links.append(safeLink(url, match ? "PR #" + match[1] : "PR"));
+      });
+      if (!links.childNodes.length) { links.textContent = "—"; }
+      return [title, fmt(q.depth), duration(q.oldest_age_s), links];
+    }));
+    var utilization = outcomeCard(root, "Utilization vs Starvation", true);
+    utilizationChart(utilization, list(data.utilization_history));
+
+    var convoy = outcomeCard(root, "Convoy Say/Do & Forecast", true);
+    outcomeTable(convoy, "Convoys", ["Convoy", "Planned (+1h)", "Shipped", "Descoped", "Say/Do", "Scope creep",
+      "Critical-path ETA", "Lead time"], list(data.convoys).map(function (c) {
+      return [[c.workspace_slug || c.repo_slug, c.title || c.convoy_id].filter(Boolean).join(" · "),
+        fmt(c.planned_original), fmt(c.shipped), fmt(c.descoped), percent(c.say_do_pct),
+        percent(c.scope_creep_pct), dateValue(c.eta_utc), duration(c.lead_time_s)];
+    }));
+  }
+
+  function renderQuality(root, data, state) {
+    var s = data.scorecard || {}, a = s.autonomy || {}, q = s.quality || {}, g = s.governance || {};
+    var ladder = outcomeCard(root, "Autonomy ladder", true);
+    var audit = outcomeCard(root, "Outcome audit", true), rows = el("div");
+    var controls = el("div", null, "controls");
+    var reset = el("button", "All autonomy levels");
+    reset.type = "button";
+    controls.append(reset);
+    var auditStatus = el("span", null, "muted");
+    auditStatus.setAttribute("role", "status");
+    controls.append(auditStatus);
+    audit.append(controls, rows);
+    function filter(level) {
+      state.level = level;
+      clear(rows);
+      var matches = list(data.outcomes).filter(function (r) { return !level || r.autonomy_level === level; });
+      auditStatus.textContent = matches.length > 100 ? "Showing 100 of " + matches.length : matches.length + " outcomes";
+      ladder.querySelectorAll("button").forEach(function (button) {
+        button.setAttribute("aria-pressed", String(button.dataset.level === level));
+      });
+      reset.setAttribute("aria-pressed", String(!level));
+      outcomeTable(rows, "Outcome records", ["Outcome", "Workspace / repository", "Autonomy", "Cohort", "Investment", "PR"],
+        matches.slice(0, 100).map(function (r) {
+          return [r.title || r.bead_id || r.outcome_id, r.workspace_slug || r.repo_slug, r.autonomy_level || "—",
+            r.cohort || "—", r.invest_bucket || "—", r.pr_url ? safeLink(r.pr_url, r.pr_number ? "PR #" + r.pr_number : "PR") : "—"];
+        }));
+    }
+    segmentBar(ladder, "Shipped outcomes by autonomy level L0 through L4",
+      LADDER.map(function (level) { return [level, a.ladder?.[level]]; }), fmt, filter);
+    reset.addEventListener("click", function () { filter(""); });
+    filter(state.level);
+    var steering = outcomeCard(root, "Steering & reviewer health");
+    description(steering, [["Manual-line share", percent(a.manual_line_share_pct)],
+      ["Spec-clarity debt", percent(a.spec_clarity_debt_pct)], ["Steering actions per outcome", fmt(a.hspao, 2)],
+      ["Chair disagreement", percent(g.chair_disagreement_pct)], ["Chair directional skew", fmt(g.chair_skew, 2)],
+      ["Harness exceptions", percent(g.harness_exception_pct)]]);
+    var wave = data.wave_babysitting || {};
+    description(outcomeCard(root, "Wave babysitting"), [["Pauses", fmt(wave.pauses)],
+      ["Budget stops", fmt(wave.budget_stops)], ["Circuit breakers", fmt(wave.circuit_breakers)],
+      ["Mid-wave harness fixes", fmt(wave.mid_wave_harness_fixes)]]);
+    outcomeTable(outcomeCard(root, "Quality & survival cohorts", true), "Quality cohorts",
+      ["Cohort", "30d CFR", "PR survival", "Unplanned line survival", "Mature sample"],
+      [["Agent", percent(q.cfr_30d_agent_pct), "—", "—", "—"], ["Human", percent(q.cfr_30d_human_pct), "—", "—", "—"],
+        ["Combined", "—", percent(q.pr_survival_30d_pct), percent(q.line_survival_30d_unplanned_pct), fmt(q.matured_n)]]);
+  }
+
+  function renderEconomics(root, data, state) {
+    var s = data.scorecard || {}, score = s.economics || {}, e = data.economics || {};
+    var cost = outcomeCard(root, "Cash and estimated human time");
+    var rate = el("input");
+    rate.type = "range"; rate.id = "outcomes-hourly-rate"; rate.min = "0"; rate.max = "400"; rate.step = "5";
+    rate.value = String(state.rate);
+    var label = el("label", null, "outcomes-rate"), rateText = el("span");
+    label.htmlFor = rate.id;
+    label.append(rateText, rate);
+    var breakdown = el("div"), savings = score.hours_saved_band || {};
+    function updateRate() {
+      state.rate = Number(rate.value);
+      rateText.textContent = "Hourly rate · $" + state.rate + "/hr";
+      rate.setAttribute("aria-valuetext", "$" + state.rate + " per hour");
+      clear(breakdown);
+      var human = Number.isFinite(score.h_proxy_min_per_outcome) ? score.h_proxy_min_per_outcome / 60 * state.rate : null;
+      var total = human != null && score.c_direct_per_outcome_usd != null ? human + score.c_direct_per_outcome_usd : null;
+      description(breakdown, [
+        ["C_direct · cash per outcome", money(score.c_direct_per_outcome_usd)],
+        ["C_direct · observed cash total", money(e.c_direct_usd)],
+        ["Used infrastructure", money(e.c_infra_used_usd)],
+        ["H_proxy · estimated time per outcome", score.h_proxy_min_per_outcome == null ? "—" : fmt(score.h_proxy_min_per_outcome, 1) + " min"],
+        ["[Estimate] Human cost per outcome", money(human)],
+        ["[Estimate] Fully loaded per outcome", money(total)],
+        ["Idle infrastructure overhead", money(e.c_infra_idle_tax_usd)],
+      ]);
+    }
+    rate.addEventListener("input", updateRate);
+    updateRate();
+    var drawer = el("details");
+    drawer.open = state.assumptions;
+    drawer.addEventListener("toggle", function () { state.assumptions = drawer.open; });
+    drawer.append(el("summary", "Assumptions"), el("p",
+      "Cash uses locally attributed compute spend. CI and infrastructure charges appear when priced. H_proxy estimates time from observed steering events, including 2 minutes per retry and 15 minutes per manual gate intervention."));
+    drawer.append(el("p", "Hours saved use manual-effort priors by complexity, less observed steering time. Fleet bands sum reported workspace estimates."));
+    cost.append(label, breakdown, el("p", "[P20 / P50 / P80] Hours saved · " +
+      ["p20", "p50", "p80"].map(function (key) { return fmt(savings[key], 1); }).join(" / ")), drawer);
+
+    var yieldCard = outcomeCard(root, "Spend yield");
+    var spend = e.spend_yield || {};
+    segmentBar(yieldCard, "Five-bucket spend yield", [
+      ["First-pass", spend.y_first_pass_usd], ["Draft-polish rework", spend.y_rework_usd],
+      ["Zero-diff waste", spend.y_zerodiff_usd], ["Harness crashes", spend.y_harness_usd],
+      ["Abandoned", spend.y_abandoned_usd],
+    ], money);
+    description(yieldCard, [["Shipped yield", percent(score.net_shipped_yield_pct)],
+      ["Rework multiplier", score.rework_multiplier == null ? "—" : fmt(score.rework_multiplier, 2) + "×"],
+      ["Unattributed spend", percent(score.unattributed_spend_pct)]]);
+
+    var mix = outcomeCard(root, "Investment balance", true), investment = s.investment || {};
+    var select = el("select");
+    select.setAttribute("aria-label", "Investment cohort");
+    [["combined", "Combined"], ["agent", "Agent"], ["human", "Human"]].forEach(function (pair) {
+      var option = el("option", pair[1]); option.value = pair[0]; select.append(option);
+    });
+    select.value = state.cohort;
+    var chart = el("div");
+    function updateMix() {
+      state.cohort = select.value;
+      clear(chart);
+      var values = e.investment?.[state.cohort + "_pct"] || {};
+      var combined = state.cohort === "combined" ? investment : {};
+      segmentBar(chart, "Shipped investment mix", [
+        ["New features", values.feature ?? combined.features_pct], ["Bug fixes", values.bug ?? combined.bugs_pct],
+        ["Tech debt", values.debt ?? combined.debt_pct], ["KTLO / Ops", values.ktlo ?? combined.ktlo_pct],
+      ], percent, null, 100);
+      chart.append(badge("Unclassified " + percent(values.unclassified ?? combined.unclassified_pct), "muted"));
+    }
+    select.addEventListener("change", updateMix);
+    updateMix();
+    mix.append(select, chart);
+    description(mix, [["Product maintenance share", percent(investment.prod_maint_pct)],
+      ["Factory internal tax", percent(investment.factory_tax_pct)]]);
+  }
+
+  function renderGovernance(root, data, endpoint) {
+    var card = outcomeCard(root, "Governance policy checks", true);
+    var s = data.scorecard || {}, g = s.governance || {}, config = data.config_compliance || {};
+    function yesNo(value) { return value == null ? "—" : value ? "Pass" : "Breach"; }
+    description(card, [["Hindsight disabled", yesNo(config.hindsight_disabled)],
+      ["JEV gates off", yesNo(config.jev_gates_off)], ["Retired model calls", fmt(g.retired_model_calls)],
+      ["Chair disagreement", percent(g.chair_disagreement_pct)], ["Harness exceptions", percent(g.harness_exception_pct)],
+      ["Visual checks passed", percent(data.visual?.deterministic_pass_pct)],
+      ["Blocking axe findings", data.visual?.rounds ? fmt(data.visual.axe_blocking_count) : "—"]]);
+    var rejections = Object.entries(data.chairs?.directional_rejections || {});
+    if (rejections.length) {
+      outcomeTable(card, "Chair disagreements", ["Chair", "Sole request for changes"], rejections);
+    }
+    var workspaces = list(data.workspaces);
+    if (workspaces.length) {
+      var matrix = outcomeCard(root, "Workspace policy matrix", true);
+      outcomeTable(matrix, "Workspace governance", ["Workspace", "Coverage", ...governanceChecks({}).map(function (c) { return c[0]; })],
+        workspaces.map(function (w) {
+          var status = { available: "Reporting", unsupported: "Older workspace", unavailable: "Unavailable", stopped: "Stopped" }[w.status];
+          return [w.slug, status || "—", ...governanceChecks(w.scorecard?.governance || {}).map(function (c) {
+            return badge(c[1], c[2] == null ? "muted" : c[2] ? "ok" : "bad");
+          })];
+        }));
+    }
+    var exports = outcomeCard(root, "CSV export", true);
+    var tools = el("div", null, "controls");
+    [["outcomes", "Outcomes CSV"], ["convoys", "Convoys CSV"], ["scorecard", "Scorecard CSV"]].forEach(function (view) {
+      var link = el("a", view[1]); link.href = endpoint + ".csv?view=" + view[0]; link.download = "";
+      tools.append(link);
+    });
+    exports.append(tools);
+  }
+
+  window.initOutcomes = function (endpoint) {
+    var toggle = $("outcomes-toggle"), root = $("outcomes-control");
+    if (!toggle || !root) { return; }
+    var tabs, panels, state = { view: "flow", level: "", rate: 150, cohort: "combined", assumptions: false };
+    var timer, data, pending = false, drawnData, drawnView, drawnScorecard;
+    function renderPanel() {
+      if (!data || (data === drawnData && state.view === drawnView)) { return; }
+      drawnData = data;
+      drawnView = state.view;
+      var grid = el("div", null, "outcomes-grid"), panel = panels[state.view];
+      clear(panel);
+      if (state.view === "flow") { renderFlow(grid, data); }
+      if (state.view === "quality") { renderQuality(grid, data, state); }
+      if (state.view === "economics") { renderEconomics(grid, data, state); }
+      if (state.view === "governance") { renderGovernance(grid, data, endpoint); }
+      panel.append(grid);
+    }
+    function select(view, focus) {
+      state.view = view;
+      OUTCOME_VIEWS.forEach(function (pair) {
+        var name = pair[0], active = name === view;
+        tabs[name].setAttribute("aria-selected", String(active));
+        tabs[name].tabIndex = active ? 0 : -1;
+        panels[name].hidden = !active;
+      });
+      renderPanel();
+      if (focus) { tabs[view].focus(); }
+    }
+    function renderCurrent() {
+      if (!data || root.hidden) { return; }
+      if (drawnScorecard !== data && !$("outcomes-scorecard").contains(document.activeElement)) {
+        renderScorecard(data, select);
+        drawnScorecard = data;
+      }
+      if (!panels[state.view].contains(document.activeElement)) { renderPanel(); }
+    }
+    function setup() {
+      tabs = {}; panels = {};
+      OUTCOME_VIEWS.forEach(function (pair, index) {
+        var view = pair[0], tab = el("button", pair[1]), panel = el("div");
+        tab.type = "button"; tab.id = "outcomes-tab-" + view; panel.id = "outcomes-view-" + view;
+        tab.setAttribute("role", "tab"); tab.setAttribute("aria-controls", panel.id);
+        panel.setAttribute("role", "tabpanel"); panel.setAttribute("aria-labelledby", tab.id);
+        panel.tabIndex = 0; panels[view] = panel; tabs[view] = tab;
+        tab.addEventListener("click", function () { select(view); });
+        tab.addEventListener("keydown", function (event) {
+          var target = { ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: OUTCOME_VIEWS.length - 1 }[event.key];
+          if (typeof target !== "number") { return; }
+          event.preventDefault();
+          select(OUTCOME_VIEWS[(target + OUTCOME_VIEWS.length) % OUTCOME_VIEWS.length][0], true);
+        });
+        $("outcomes-tabs").append(tab);
+        $("outcomes-views").append(panel);
+      });
+      select(state.view);
+    }
+    function refresh() {
+      if (pending || root.hidden) { return; }
+      pending = true;
+      if (!data) { $("outcomes-status").textContent = "Loading outcomes…"; }
+      getJson(endpoint).then(function (payload) {
+        if (payload.schema_version !== "factory-outcomes.v1") { throw new Error("Unsupported outcomes schema"); }
+        data = payload;
+        var coverage = list(data.workspaces);
+        var reporting = coverage.filter(function (w) { return w.status === "available"; }).length;
+        var detail = [(data.window_days || 30) + "-day outcome window"];
+        if (coverage.length) { detail.push(reporting + " of " + coverage.length + " workspaces reporting"); }
+        if (data.pr_feed_available === false) { detail.push("Live queue coverage incomplete · PR feed unavailable"); }
+        if (data.details_truncated) { detail.push("Workspace detail limited on the JSON feed"); }
+        if (data.error || data.discovery_error) { detail.push(data.error || data.discovery_error); }
+        $("outcomes-status").textContent = detail.join(" · ");
+        renderCurrent();
+      }).catch(function () {
+        $("outcomes-status").textContent = data ? "Refresh failed · showing the last outcomes snapshot" : "Outcomes are unavailable";
+      }).finally(function () { pending = false; });
+    }
+    root.addEventListener("focusout", function () {
+      setTimeout(renderCurrent, 0);
+    });
+    toggle.addEventListener("click", function () {
+      root.hidden = !root.hidden;
+      toggle.setAttribute("aria-expanded", String(!root.hidden));
+      root.parentElement.toggleAttribute("data-outcomes-open", !root.hidden);
+      if (root.hidden) {
+        clearInterval(timer);
+      } else {
+        if (!tabs) { setup(); }
+        renderCurrent();
+        refresh();
+        timer = setInterval(refresh, 15000);
+      }
+    });
+  };
+
   document.addEventListener("DOMContentLoaded", function () {
+    if (!$("fleet-header")) { return; }
+    window.initOutcomes(basePath + "/api/fleet/outcomes");
     initDrawer();
     $("fleet-refresh").addEventListener("click", fetchOverview);
     connect();

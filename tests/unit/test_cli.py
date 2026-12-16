@@ -282,6 +282,7 @@ def test_installed_unit_preserves_security_policy_and_runtime_config(
         "FACTORY_DASHBOARD_ALLOWED_HOSTS": "dash.example, second.example",
         "FACTORY_DASHBOARD_SUPERVISOR_TOML": str(supervisor),
         "GC_EXTERNAL_ACCESS_URL": "https://coder.example/proxy?token=private",
+        "HOST_MONTHLY_COST_USD": "730",
     }
     flags = [
         "--base-path",
@@ -311,12 +312,15 @@ def test_installed_unit_preserves_security_policy_and_runtime_config(
             "dash.example, second.example",
             "--supervisor-toml",
             str(supervisor),
+            "--host-monthly-cost-usd",
+            "0",
         ]
         env["FACTORY_DASHBOARD_ALLOWED_HOSTS"] = "other.example"
         env["FACTORY_DASHBOARD_SUPERVISOR_TOML"] = "other.toml"
 
     assert cli.main([*flags, "--dry-run"], env=env) == 0
     direct = json.loads(capsys.readouterr().out)
+    assert direct["config"]["host_monthly_cost_usd"] == (0 if cli_override else 730)
     assert direct["security_policy"] == {
         "allowed_hosts": ["coder.example", "dash.example", "second.example", "supervisor.example"],
         "configured_base_path": "/proxy",
@@ -344,6 +348,7 @@ def test_installed_unit_preserves_security_policy_and_runtime_config(
         "budget_cache_ttl_s",
         "sse_poll_interval_s",
         "max_sse_clients",
+        "host_monthly_cost_usd",
     ):
         assert installed["config"][name] == direct["config"][name]
 

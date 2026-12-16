@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import os
 import re
 import shlex
@@ -9,7 +10,7 @@ import subprocess
 import tomllib
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from statistics import quantiles
 from typing import Literal
@@ -25,6 +26,7 @@ from factory_dashboard.drain_reader import (
     _open_file,
     _read_optional_object,
     _run_entries,
+    _run_entry_rows,
     _strings,
     _text,
     _timestamp,
@@ -158,6 +160,13 @@ class A4ConfigAudit(ConfigCompliance):
     retired_model_entries: int | None = None
     retired_model_calls: int | None = None
     runtime_check_requested: bool = False
+    retired_model_call_observed: bool = False
+
+    @property
+    def runtime_compliant(self) -> bool | None:
+        if self.retired_model_call_observed:
+            return False
+        return self.retired_model_calls == 0 if self.retired_model_calls is not None else None
 
     @property
     def compliant(self) -> bool:
@@ -167,8 +176,8 @@ class A4ConfigAudit(ConfigCompliance):
             and self.jev_gates_off is True
             and self.retired_model_entries == 0
             and (
-                self.retired_model_calls == 0
-                or (not self.runtime_check_requested and self.retired_model_calls is None)
+                self.runtime_compliant is True
+                or (not self.runtime_check_requested and self.runtime_compliant is None)
             )
         )
 
@@ -225,7 +234,7 @@ def _classify(
     polish: list[DraftPolishEntry],
     *,
     manual: bool,
-) -> tuple[bool, AutonomyLevel | None]:
+) -> tuple[bool, AutonomyLevel | None, JsonObject]:
     close_reason = _text(issue.get("close_reason")).strip()
     if _SHIPPED.match(_normalize_reason(close_reason)):
         headline = _PR_TITLE_SEPARATOR.split(close_reason, maxsplit=1)[0]
@@ -325,11 +334,28 @@ def _classify(
         )
     )
     if not shipped:
-        return False, None
+        return False, None, {}
     if conflicting_pr and not abandoned_pr:
-        return True, None
+        return True, None, {}
+
+    shipments = [
+        run
+        for run in pr_runs
+        if run.get("outcome") in ("merged", "merged_external")
+        or run.get("draft_status") == "merged_external"
+        or _text(run.get("merge_sha")).strip()
+    ]
+    shipment_merge = {}
+    if not abandoned_pr and len(_pr_links(_text(run.get("pr_url")) for run in shipments)) <= 1:
+        shipment_merge = max(
+            shipments,
+            key=lambda run: (
+                _timestamp(_text(run.get("ts_utc"))) or dt.datetime.min.replace(tzinfo=dt.UTC)
+            ),
+            default={},
+        )
     if takeover:
-        return True, "L4"
+        return True, "L4", shipment_merge
     polished = any(entry.last_status == "promoted" for entry in polish)
     if override or (
         closed_as_shipped
@@ -338,7 +364,7 @@ def _classify(
         and not polished
         and any(_text(record.get("outcome")) in _DRAFT_OUTCOMES for record in pr_records)
     ):
-        return True, "L3"
+        return True, "L3", shipment_merge
 
     merged_times = [_timestamp(_text(run.get("ts_utc"))) for run in merged]
     cutoff = max(
@@ -354,17 +380,17 @@ def _classify(
         )
         for entry in polish
     ):
-        return True, "L2"
+        return True, "L2", shipment_merge
     if polished or any(run.get("promotion_source") == "polisher" for run in merged):
-        return True, "L1"
+        return True, "L1", shipment_merge
     if (
         len(runs) == len(merged) == 1
         and merged[0].get("is_resume") is not True
         and _text(attempted.get("outcome")) not in _DRAFT_OUTCOMES
         and not any(entry.passes > 0 for entry in polish)
     ):
-        return True, "L0"
-    return True, None
+        return True, "L0", shipment_merge
+    return True, None, shipment_merge
 
 
 def _convoy_parents(rows: Mapping[str, JsonObject]) -> dict[str, set[str]]:
@@ -423,7 +449,7 @@ def read_autonomy_metrics(
         labels = set(_strings(issue.get("labels")))
         manual = bool(labels & _MANUAL_LINES)
         attempt = attempts.get(bead_id)
-        shipped, level = _classify(
+        shipped, level, _ = _classify(
             issue,
             runs.get(bead_id, []),
             attempt if isinstance(attempt, dict) else {},
@@ -542,7 +568,20 @@ def _finding_severities(body: str) -> Iterator[str]:
             yield match[1].upper()
 
 
-def read_chair_metrics(state_dir: Path, *, bead_ids: Iterable[str] | None = None) -> ChairStats:
+def _in_chair_window(timestamp: str, start: dt.datetime | None, end: dt.datetime | None) -> bool:
+    if start is None and end is None:
+        return True
+    ts = _timestamp(timestamp)
+    return ts is not None and (start is None or ts >= start) and (end is None or ts <= end)
+
+
+def read_chair_metrics(
+    state_dir: Path,
+    *,
+    bead_ids: Iterable[str] | None = None,
+    start_utc: dt.datetime | None = None,
+    end_utc: dt.datetime | None = None,
+) -> ChairStats:
     """Compare decisive chair verdicts in the same bead and review round."""
     scope = set(bead_ids) if bead_ids is not None else None
     reviews: dict[tuple[str, int], dict[str, str]] = defaultdict(dict)
@@ -553,6 +592,9 @@ def read_chair_metrics(state_dir: Path, *, bead_ids: Iterable[str] | None = None
         review = _parse_review(
             bead_id, match[0], raw.decode("utf-8", errors="replace"), round_num, chair
         )
+        ts = review.summary.ts_utc
+        if ts and not _in_chair_window(ts, start_utc, end_utc):
+            continue
         verdict = review.summary.verdict
         if verdict:
             reviews[bead_id, round_num][chair] = verdict
@@ -581,6 +623,8 @@ def read_chair_metrics(state_dir: Path, *, bead_ids: Iterable[str] | None = None
         with _open_directory(state_dir) as fd:
             for run in _run_entries(fd):
                 if (scope is not None and run["bead_id"] not in scope) or run["outcome"] == "skip":
+                    continue
+                if not _in_chair_window(_text(run.get("ts_utc")), start_utc, end_utc):
                     continue
                 run_count += 1
                 exceptions += (
@@ -815,18 +859,25 @@ def _valid_model_usage(value: object) -> bool:
     return False
 
 
-def _retired_runtime_models(state_dir: Path) -> int | None:
+def _retired_runtime_models(state_dir: Path) -> tuple[int | None, bool]:
+    """Return the exact count when covered and whether any retired call was observed."""
     count: int | None = None
+    complete = True
     try:
         with _open_directory(state_dir) as fd:
-            for run in _run_entries(fd, require_complete=True):
-                models = run.get("models_used")
-                if not isinstance(models, (list, dict)) or not _valid_model_usage(models):
-                    return None
-                count = (count or 0) + _retired_models(models)
-    except (OSError, ValueError, RecursionError):
-        return None
-    return count
+            for run in _run_entry_rows(fd):
+                models = run.get("models_used") if run is not None else None
+                if not isinstance(models, (list, dict)):
+                    complete = False
+                    continue
+                try:
+                    count = (count or 0) + _retired_models(models)
+                    complete = _valid_model_usage(models) and complete
+                except RecursionError:
+                    complete = False
+    except OSError:
+        complete = False
+    return count if complete else None, count is not None and count > 0
 
 
 def audit_a4_gc_optimal(
@@ -841,14 +892,19 @@ def audit_a4_gc_optimal(
     A supplied service file uses its directory as the unit load path. The default
     service uses the local systemd user unit load path.
     """
-    runtime_requested = state_dir is not None
+    calls, observed = _retired_runtime_models(state_dir) if state_dir is not None else (None, False)
+    runtime_audit = A4ConfigAudit(
+        retired_model_calls=calls,
+        runtime_check_requested=state_dir is not None,
+        retired_model_call_observed=observed,
+    )
     default_unit = city_path is None and unit_path is None
     if city_path is None:
         city_path = Path.home() / "gc-city/city.toml"
     try:
         city = tomllib.loads(_read_config_file(city_path))
     except (OSError, ValueError, RecursionError):
-        return A4ConfigAudit(runtime_check_requested=runtime_requested)
+        return runtime_audit
 
     units: tuple[str, ...] = ()
     try:
@@ -858,7 +914,7 @@ def audit_a4_gc_optimal(
             units = _read_service_units(unit_path.name, (unit_path.expanduser().parent,))
         unit_env, unit_files, unit_unsets = _unit_environment(units)
     except (OSError, ValueError, subprocess.SubprocessError):
-        return A4ConfigAudit(runtime_check_requested=runtime_requested)
+        return runtime_audit
 
     providers = _table(city.get("providers"))
     roster_ok = all(
@@ -904,7 +960,8 @@ def audit_a4_gc_optimal(
         for key, value in process_env.items()
         if key.startswith("GC_") and key.endswith("_MODEL")
     )
-    return A4ConfigAudit(
+    return replace(
+        runtime_audit,
         a4_gc_optimal=roster_ok,
         hindsight_disabled=markers["HINDSIGHT_DISABLED"],
         jev_gates_off=markers["HTA_JEV_GATES_ENABLED"],
@@ -913,6 +970,4 @@ def audit_a4_gc_optimal(
             if file_audit is not None
             else None
         ),
-        retired_model_calls=_retired_runtime_models(state_dir) if state_dir is not None else None,
-        runtime_check_requested=runtime_requested,
     )

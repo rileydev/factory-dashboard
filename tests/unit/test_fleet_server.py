@@ -21,6 +21,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from factory_dashboard import __version__
+from factory_dashboard.fleet_aggregator import _aggregate_outcomes
 from factory_dashboard.fleet_proxy import FleetProxy
 from factory_dashboard.fleet_server import FleetApp, FleetDashboardServer, create_fleet_server
 from factory_dashboard.log_stream import SSE_KEEPALIVE
@@ -29,6 +30,7 @@ from factory_dashboard.models import (
     DashboardConfig,
     FleetOverviewSnapshot,
     FleetWorkspaceSummary,
+    OutcomesSnapshot,
 )
 from factory_dashboard.security import SECURITY_HEADERS
 
@@ -46,6 +48,7 @@ class _Upstream(ThreadingHTTPServer):
     def __init__(self) -> None:
         self.calls: SimpleQueue[tuple[str, str | None, str | None]] = SimpleQueue()
         self.analytics: dict[str, object] = {}
+        self.outcomes: dict[str, dict[str, object]] = {}
         self.release = threading.Event()
         self.waiting = threading.Event()
         self.disconnected = threading.Event()
@@ -70,7 +73,9 @@ class _WorkspaceHandler(BaseHTTPRequestHandler):
         session = self.headers.get("Coder-Session-Token")
         credentials = f"{os.environ['CODER_API_TOKEN']} {session or ''} {_LITELLM_KEY}"
         upstream.calls.put((self.path, session, self.headers.get("Last-Event-ID")))
-        if parts.path == "/offline/api/snapshot":
+        if parts.path in upstream.outcomes:
+            self._json(upstream.outcomes[parts.path])
+        elif parts.path == "/offline/api/snapshot":
             self._json({"detail": credentials}, status=503)
         elif parts.path == "/alpha/api/snapshot":
             self._json(
@@ -850,3 +855,266 @@ def test_fleet_analytics_csv_preserves_line_breaks_and_formula_like_text() -> No
     assert [row["total_wall_s"] for row in rows] == ["10"] * len(titles)
     empty = fleet_analytics_csv({}, "tasks")
     assert list(csv.reader(io.StringIO(empty, newline=""))) == [reader.fieldnames]
+
+
+@pytest.mark.parametrize(
+    ("calls", "config", "policy"), [(2, 100, 0), (0, 100, 100), (None, 100, None), (None, 0, 0)]
+)
+def test_fleet_outcomes_aggregates_cost_flow_and_a4_evidence(
+    calls: int | None, config: int, policy: int | None
+) -> None:
+    parts = []
+    for name, cash, shipped, processing, delivery, retired in (
+        ("alpha", 10, 1, 10, 100, 0),
+        ("beta", 90, 0, 45, 300, calls),
+    ):
+        snapshot = OutcomesSnapshot().to_dict()
+        snapshot["economics"] = {
+            "c_direct_usd": cash,
+            "shipped_outcomes": shipped,
+            "shipped_convoys": shipped,
+            "c_total_estimate": {"base_usd": cash},
+        }
+        snapshot["flow_efficiency"] = {"processing_s": processing, "delivery_s": delivery}
+        snapshot["scorecard"]["speed"]["flow_efficiency_pct"] = 100 * processing / delivery
+        # Older workspaces can report a configuration pass without runtime evidence.
+        snapshot["scorecard"]["governance"].update(
+            a4_config_pct=config if name == "beta" else 100, retired_model_calls=retired
+        )
+        parts.append((name, "available", snapshot))
+    fleet = _aggregate_outcomes(parts)
+    assert fleet["economics"]["c_direct_usd"] == 100
+    assert fleet["economics"]["shipped_outcomes"] == 1
+    scorecard = fleet["scorecard"]
+    assert scorecard["economics"]["c_direct_per_outcome_usd"] == 100
+    assert scorecard["economics"]["c_direct_per_convoy_usd"] == 100
+    assert scorecard["economics"]["c_total_est_per_outcome_usd"] == 100
+    assert scorecard["speed"]["flow_efficiency_pct"] == pytest.approx(100 * 55 / 400)
+    assert fleet["flow_efficiency"] == {"processing_s": 55, "delivery_s": 400}
+    assert scorecard["governance"]["a4_config_pct"] == policy
+    assert scorecard["governance"]["retired_model_calls"] == calls
+
+
+@pytest.mark.parametrize(
+    ("second_spend", "second_shipments", "unit_cost"),
+    [(None, 1, None), (None, 0, None), (0, 1, 5.5)],
+)
+def test_fleet_outcomes_unit_cost_requires_spend_coverage(
+    second_spend: float | None, second_shipments: int, unit_cost: float | None
+) -> None:
+    parts = []
+    for name, cash, shipped in (("alpha", 11, 1), ("beta", second_spend, second_shipments)):
+        snapshot = OutcomesSnapshot().to_dict()
+        snapshot["economics"] = {
+            "c_direct_usd": cash,
+            "shipped_outcomes": shipped,
+            "shipped_convoys": shipped,
+            "c_total_estimate": {"base_usd": cash or 0},
+        }
+        parts.append((name, "available", snapshot))
+
+    fleet = _aggregate_outcomes(parts)
+    assert fleet["economics"]["c_direct_usd"] == 11
+    assert fleet["economics"]["shipped_outcomes"] == 1 + second_shipments
+    economics = fleet["scorecard"]["economics"]
+    assert economics["c_direct_per_outcome_usd"] == unit_cost
+    assert economics["c_direct_per_convoy_usd"] == unit_cost
+    assert economics["c_total_est_per_outcome_usd"] == unit_cost
+
+
+def _outcomes_fixture(lead: int, shipped: int, title: str) -> dict[str, object]:
+    score = OutcomesSnapshot().to_dict()
+    score["scorecard"]["speed"].update(n=1, bead_lead_p50_s=lead)
+    score["scorecard"]["capacity"]["binding_constraint"] = (
+        "HUMAN_BANDWIDTH_BOUND" if lead > 20 else "HEALTHY"
+    )
+    score["scorecard"]["autonomy"].update(ladder={"L0": 1}, tar_pct=100)
+    score["scorecard"]["governance"]["chair_disagreement_pct"] = 100 if lead > 20 else 0
+    score["scorecard"]["economics"]["hours_saved_band"] = {"p20": 1, "p50": 2, "p80": 3}
+    score["metric_weights"] = {"autonomy.tar_pct": 1, "governance.chair_disagreement_pct": lead}
+    timing = {"stage_name": "bead_lead_time", "duration_s": lead, "source": "coarse"}
+    score["stage_funnel"] = [{**timing, "n": 1, "p50_s": lead, "p90_s": lead, "p95_s": lead}]
+    score["outcomes"] = [{"title": title, "outcome_id": "same-id", "stage_timings": [timing]}]
+    score["convoys"] = [
+        {
+            "convoy_id": "same-convoy",
+            "title": title,
+            "planned_original": lead,
+            "shipped_original": shipped,
+            "added_creep": 1,
+            "lead_time_s": lead,
+        }
+    ]
+    score["queue_aging"] = [
+        {
+            "queue": "ready_backlog",
+            "depth": shipped,
+            "oldest_age_s": lead,
+            "p90_age_s": lead,
+            "pr_urls": ["https://example.test/p/1"],
+        }
+    ]
+    score["chairs"] = {"directional_rejections": {"chair1": shipped}}
+    score["wave_babysitting"] = {"pauses": 2}
+    score["config_compliance"]["a4_gc_optimal"] = True
+    only_feature = {"feature": 100, "bug": 0, "debt": 0, "ktlo": 0, "unclassified": 0}
+    only_debt = {"feature": 0, "bug": 0, "debt": 100, "ktlo": 0, "unclassified": 0}
+    score["economics"] = {
+        "c_direct_usd": lead,
+        "shipped_outcomes": shipped,
+        "spend_yield": {"y_first_pass_usd": shipped, "y_rework_usd": 2},
+        "agent_mix_n": shipped,
+        "combined_mix_n": shipped,
+        "investment": {
+            "combined_pct": only_feature if lead < 20 else only_debt,
+            "agent_pct": only_feature if lead < 20 else only_debt,
+        },
+    }
+    score["utilization_history"] = [
+        {
+            "ts_utc": "2026-12-16T18:00:01Z",
+            "slots": shipped,
+            "busy_util_pct": lead,
+            "starvation_pct": 0,
+            "ready_backlog": shipped,
+        }
+    ]
+    score["utilization_slot_seconds"] = {
+        "busy": shipped * lead / 10,
+        "busy_observed": shipped * 10,
+        "starved": shipped * 2,
+        "starvation_observed": shipped * 4 if lead < 20 else shipped * 2,
+    }
+    return score
+
+
+def test_fleet_utilization_with_legacy_workspace_percentages() -> None:
+    legacy = OutcomesSnapshot().to_dict()
+    legacy["scorecard"]["capacity"].update(busy_util_pct=10, starvation_pct=90)
+    part = ("legacy", "available", legacy)
+    capacity = _aggregate_outcomes([part])["scorecard"]["capacity"]
+    assert (capacity["busy_util_pct"], capacity["starvation_pct"]) == (10, 90)
+    current = _outcomes_fixture(30, 10, "Current")
+    capacity = _aggregate_outcomes([part, ("current", "available", current)])["scorecard"][
+        "capacity"
+    ]
+    assert (capacity["busy_util_pct"], capacity["starvation_pct"]) == (None, None)
+
+
+def test_fleet_outcomes_rolls_up_new_workspaces_and_skips_older_ones(
+    config: DashboardConfig, upstream: _Upstream, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert config.fleet_targets_file is not None
+    slugs = ("alpha", "beta", "beads-failed", "offline", "malformed", "wrong-schema")
+    config.fleet_targets_file.write_text(
+        json.dumps([{"slug": slug, "api_base_url": f"{upstream.url}/{slug}"} for slug in slugs])
+    )
+    title = "\t-Formula " + _FILE_TOKEN + " " + _CODER_TOKEN + " " + _LITELLM_KEY
+    upstream.outcomes.update(
+        {
+            "/alpha/api/outcomes": _outcomes_fixture(10, 5, title),
+            "/beta/api/outcomes": _outcomes_fixture(30, 10, "\r@Formula"),
+            "/beads-failed/api/outcomes": {
+                **OutcomesSnapshot().to_dict(),
+                "error": "Beads collection failed",
+            },
+            "/malformed/api/outcomes": {"schema_version": "factory-outcomes.v1", "error": title},
+            "/wrong-schema/api/outcomes": {"schema_version": "old", "scorecard": {title: title}},
+        }
+    )
+    upstream.outcomes["/alpha/api/outcomes"]["insights"] = [{_FILE_TOKEN: title}]
+    monkeypatch.setattr(
+        "factory_dashboard.fleet_discovery.FleetDiscoveryService.get_token",
+        lambda self: _FILE_TOKEN,
+    )
+    headers = {"Host": _EXTERNAL, "X-Forwarded-Prefix": "/fleet"}
+    url = "/fleet/api/fleet/outcomes"
+    with _running(create_fleet_server(config)) as server:
+        response, body = _request(server, url, headers=headers)
+        assert response.status == 200
+        assert all(
+            secret.encode() not in body for secret in (_FILE_TOKEN, _CODER_TOKEN, _LITELLM_KEY)
+        )
+        data = json.loads(body)
+        assert data["schema_version"] == "factory-outcomes.v1"
+        assert {w["slug"]: w["status"] for w in data["workspaces"]} == {
+            "alpha": "available",
+            "beta": "available",
+            "beads-failed": "unavailable",
+            "offline": "unsupported",
+            "malformed": "unavailable",
+            "wrong-schema": "unsupported",
+        }
+        assert b"[REDACTED]" in body
+        assert [(row["workspace_slug"], row["outcome_id"]) for row in data["outcomes"]] == [
+            ("alpha", "same-id"),
+            ("beta", "same-id"),
+        ]
+        assert data["scorecard"]["speed"]["bead_lead_p90_s"] == 28
+        assert data["scorecard"]["speed"]["n"] == 2
+        assert data["scorecard"]["autonomy"]["tar_pct"] == 100
+        assert data["scorecard"]["autonomy"]["ladder"]["L0"] == 2
+        assert data["scorecard"]["capacity"]["convoy_say_do_pct"] == 37.5
+        assert data["scorecard"]["capacity"]["scope_creep_pct"] == 5
+        assert data["scorecard"]["capacity"]["binding_constraint"] == "HUMAN_BANDWIDTH_BOUND"
+        assert data["scorecard"]["capacity"]["busy_util_pct"] == pytest.approx(70 / 3)
+        assert data["scorecard"]["capacity"]["starvation_pct"] == 75
+        assert data["utilization_history"][0]["starvation_pct"] == 0
+        assert data["scorecard"]["governance"]["chair_disagreement_pct"] == 75
+        assert data["scorecard"]["governance"]["chair_skew"] == 1
+        assert data["scorecard"]["investment"]["features_pct"] == pytest.approx(100 / 3)
+        assert data["scorecard"]["economics"]["rework_multiplier"] == pytest.approx(19 / 15)
+        assert data["scorecard"]["economics"]["hours_saved_band"]["p50"] == 4
+        assert data["economics"]["c_direct_usd"] == 40
+        assert data["economics"]["shipped_outcomes"] == 15
+        assert data["queue_aging"][0]["depth"] == 15
+        assert data["queue_aging"][0]["oldest_age_s"] == 30
+        assert data["queue_aging"][0]["p90_age_s"] is None
+        assert data["wave_babysitting"]["pauses"] == 4
+        assert data["config_compliance"]["a4_gc_optimal"] is True
+        head, empty = _request(server, url, headers=headers, method="HEAD")
+        assert head.status == 200 and not empty
+        assert int(head.getheader("Content-Length", "0")) == len(body)
+        for view in ("outcomes", "convoys", "scorecard"):
+            csv_url = url + ".csv?view=" + view
+            resp, payload = _request(server, csv_url, headers=headers)
+            assert resp.status == 200
+            assert (
+                resp.getheader("Content-Disposition")
+                == f'attachment; filename="fleet-outcomes-{view}.csv"'
+            )
+            assert all(
+                key.encode() not in payload for key in (_FILE_TOKEN, _CODER_TOKEN, _LITELLM_KEY)
+            )
+            rows = list(csv.DictReader(io.StringIO(payload.decode())))
+            if view == "scorecard":
+                assert {"pillar": "speed", "metric": "bead_lead_p90_s", "value": "28"} in rows
+            else:
+                assert [(row["workspace_slug"], row["title"][:3]) for row in rows] == [
+                    ("alpha", "'\t-"),
+                    ("beta", "'\r@"),
+                ]
+            head, empty = _request(server, csv_url, headers=headers, method="HEAD")
+            assert head.status == 200 and not empty
+            assert int(head.getheader("Content-Length", "0")) == len(payload)
+        calls = [upstream.calls.get_nowait() for _ in upstream.outcomes]
+        calls.append(upstream.calls.get_nowait())
+        assert {path for path, _, _ in calls} == {*upstream.outcomes, "/offline/api/outcomes"}
+        assert all(token == _FILE_TOKEN for _, token, _ in calls)
+        assert upstream.calls.empty()
+
+
+@pytest.mark.parametrize("path", ["/api/fleet/outcomes", "/api/fleet/outcomes.csv"])
+def test_fleet_outcomes_read_only_and_host_guard(fleet: FleetDashboardServer, path: str) -> None:
+    response, body = _request(fleet, path, method="OPTIONS")
+    assert (response.status, response.getheader("Allow"), body) == (204, "GET, HEAD, OPTIONS", b"")
+    response, _ = _request(fleet, path, method="DELETE")
+    assert (response.status, response.getheader("Allow")) == (405, "GET, HEAD, OPTIONS")
+    response, _ = _request(fleet, path, headers={"Host": "outside.example.test"})
+    assert response.status == 421
+
+
+@pytest.mark.parametrize("query", ["view=unknown", "view=", "view=outcomes&view=convoys"])
+def test_fleet_outcomes_csv_rejects_invalid_view(fleet: FleetDashboardServer, query: str) -> None:
+    response, body = _request(fleet, f"/api/fleet/outcomes.csv?{query}")
+    assert response.status == 400 and json.loads(body)["type"] == "invalid_view"

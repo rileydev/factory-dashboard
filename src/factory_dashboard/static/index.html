@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
   <title>factory-dashboard</title>
+  <link rel="stylesheet" href="./static/fleet.css">
   <link rel="stylesheet" href="./static/styles.css">
 </head>
 <body>
@@ -15,9 +16,17 @@
     <span id="stale-badge" class="badge warn" hidden>stale</span>
     <span id="refresh-error" class="badge bad" hidden></span>
     <span id="sse-status" class="badge">connecting</span>
+    <button id="outcomes-toggle" type="button" aria-controls="outcomes-control" aria-expanded="false">Outcomes</button>
     <a id="snapshot-link" class="link" href="./api/snapshot" target="_blank" rel="noopener noreferrer">Panel 5: /api/snapshot (JSON)</a>
   </header>
   <main>
+    <section id="outcomes-control" class="panel outcomes" aria-labelledby="outcomes-title" hidden>
+      <h2 id="outcomes-title">Outcomes Mission Control</h2>
+      <p id="outcomes-status" class="muted" role="status"></p>
+      <div id="outcomes-scorecard"></div>
+      <div id="outcomes-tabs" class="controls" role="tablist" aria-label="Outcomes views"></div>
+      <div id="outcomes-views"></div>
+    </section>
     <section id="panel-1" class="panel"><h2>Panel 1 — Live Worker &amp; Drain State</h2>
       <div id="kpis" class="kpis"></div>
       <h3>Active Builders</h3><div id="builders"></div>
@@ -68,6 +77,7 @@
     <div id="review-body"></div>
   </aside>
   <script>window.__BASE_PATH__ = "{{BASE_PATH}}";</script>
+  <script src="./static/fleet.js"></script>
   <script src="./static/app.js"></script>
 </body>
 </html>

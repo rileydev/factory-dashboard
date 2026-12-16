@@ -500,7 +500,7 @@ def test_outcomes_constants_and_config() -> None:
     assert m.INVESTMENT_LABELS == ("invest:feature", "invest:bug", "invest:debt", "invest:ktlo")
     cfg = DashboardConfig()
     assert cfg.human_hourly_rate_usd == 150.0
-    assert cfg.host_monthly_cost_usd == 0.0
+    assert cfg.host_monthly_cost_usd is None
     assert cfg.github_token_file is cfg.outcomes_db_path is None
     configured = dataclasses.replace(
         cfg,

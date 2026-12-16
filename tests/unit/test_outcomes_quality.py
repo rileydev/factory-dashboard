@@ -820,7 +820,21 @@ def test_a4_runtime_audit_requires_complete_model_coverage(tmp_path: Path) -> No
         write_runs(tmp_path, *rows)
         result = audit_a4_gc_optimal(city, environ=env, state_dir=tmp_path)
         assert result.retired_model_calls is None
+        assert result.runtime_compliant is None
         assert not result.compliant
+
+    retired = run("fd-3", models_used=["gpt-6.1-sol"])
+    for rows in ((missing, retired), (retired, missing)):
+        write_runs(tmp_path, *rows)
+        result = audit_a4_gc_optimal(city, environ=env, state_dir=tmp_path)
+        assert result.retired_model_calls is None
+        assert result.runtime_compliant is False
+        assert not result.compliant
+
+    (tmp_path / "drain-runs.jsonl").write_text("{torn\n" + json.dumps(retired) + "\n")
+    result = audit_a4_gc_optimal(tmp_path / "missing.toml", environ=env, state_dir=tmp_path)
+    assert result.retired_model_calls is None
+    assert result.runtime_compliant is False
 
     write_runs(tmp_path, covered, torn_row=True)
     result = audit_a4_gc_optimal(city, environ=env, state_dir=tmp_path)
