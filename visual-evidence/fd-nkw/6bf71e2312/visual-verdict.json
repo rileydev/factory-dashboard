@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "verdict": "PASS",
+  "deterministic_ok": true,
+  "vlm_verdict": "PASS",
+  "model": "gpt-6.2-astra",
+  "bead_id": "fd-nkw",
+  "ts_utc": "2026-12-16T05:57:51Z",
+  "totals": {
+    "captures": 2,
+    "console_errors": 0,
+    "page_errors": 0,
+    "axe_blocking": 0,
+    "axe_warnings": 0
+  },
+  "captures": [
+    {
+      "index": 1,
+      "route": "/",
+      "viewport": "1440x900",
+      "label": "Desktop",
+      "file": "desktop.png",
+      "sha256": "3ff6584e2bca4999b078e58b661e15686deb6ad270585fe6c62bb8323eef6b5f",
+      "size_bytes": 198333,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    },
+    {
+      "index": 2,
+      "route": "/",
+      "viewport": "390x844",
+      "label": "Mobile",
+      "file": "mobile.png",
+      "sha256": "f0ec80338f52afb65c2b5eed2db7770279ef8c5ccb1022e99d2ce91c8114e4ce",
+      "size_bytes": 239836,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    }
+  ],
+  "defects": [],
+  "summary": "The dashboard renders cleanly at both viewport sizes, with desktop tables adapting to labeled mobile cards without clipping or overlap. Both captures show numeric CPU readings, so the “sampling…” fallback is not exercised.",
+  "summary_md": "### Visual Judge Verdict: **PASS**\n- **Deterministic:** `PASS` | **VLM (`gpt-6.2-astra`):** `PASS` | **Captures:** `2` (console: `0`, page: `0`, axe-blocking: `0`, axe-warnings: `0`)\n- **Summary:** The dashboard renders cleanly at both viewport sizes, with desktop tables adapting to labeled mobile cards without clipping or overlap. Both captures show numeric CPU readings, so the “sampling…” fallback is not exercised."
+}
