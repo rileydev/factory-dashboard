@@ -296,8 +296,14 @@ def test_cgroup_memory_with_max_limits_and_incomplete_meminfo(tmp_path: Path) ->
     assert (res.swap_limit_mb, res.swap_pct) == (None, None)
 
 
+def _no_disk(_p: str) -> Any:
+    raise OSError
+
+
 def test_sampler_unavailable(tmp_path: Path) -> None:
-    res = CgroupTelemetrySampler(tmp_path / "nope", tmp_path / "nada").sample()
+    res = CgroupTelemetrySampler(
+        tmp_path / "nope", tmp_path / "nada", statvfs=_no_disk, stat=_no_disk
+    ).sample()
     assert not res.available and res.error
     assert "secret" not in json.dumps(to_plain(res))
 
@@ -476,7 +482,7 @@ def test_sampler_availability_tracks_current_reading(tmp_path: Path) -> None:
     root = tmp_path / "cg2"
     root.mkdir()
     meminfo = tmp_path / "missing_meminfo"
-    s = CgroupTelemetrySampler(root, meminfo)
+    s = CgroupTelemetrySampler(root, meminfo, statvfs=_no_disk, stat=_no_disk)
     _write(root, "cpu.stat", "throttled_usec 5\n")
     assert s.sample().available
 
@@ -648,3 +654,206 @@ def test_concurrent_sample_thread_safety(tmp_path: Path) -> None:
         th.join(10)
     assert not errors
     assert len(results) == 400 and all(r.available for r in results)
+
+
+# ----------------------------------------------------------------- V03-1 disk/history/host
+from types import SimpleNamespace as _NS  # noqa: E402
+
+from factory_dashboard import telemetry as _tel  # noqa: E402
+
+_GIB = 1024**3
+
+
+def _vfs(total_gb: float, free_gb: float) -> _NS:
+    return _NS(
+        f_frsize=1024,
+        f_bsize=1024,
+        f_blocks=int(total_gb * _GIB / 1024),
+        f_bfree=int(free_gb * _GIB / 1024),
+        f_bavail=int(free_gb * _GIB / 1024),
+    )
+
+
+def test_sample_disks_dedup_and_thresholds() -> None:
+    disks = _tel.sample_disks(
+        ("/", "/home"),
+        statvfs=lambda p: _vfs(100, 50),
+        stat=lambda p: _NS(st_dev=1),
+    )
+    assert len(disks) == 1
+    assert disks[0].mount == "/"
+    assert disks[0].used_pct == 50.0
+    assert disks[0].low_disk is False
+
+
+def test_sample_disks_low_by_pct_and_free() -> None:
+    vfs = {"/": _vfs(100, 10), "/home": _vfs(10, 4)}
+    disks = _tel.sample_disks(
+        ("/", "/home"),
+        statvfs=lambda p: vfs[p],
+        stat=lambda p: _NS(st_dev=1 if p == "/" else 2),
+    )
+    assert [d.low_disk for d in disks] == [True, True]
+
+
+def test_sample_disks_skips_unreadable_and_empty() -> None:
+    def bad(_p: str) -> _NS:
+        raise OSError("nope")
+
+    assert _tel.sample_disks(("/",), statvfs=bad, stat=lambda p: _NS(st_dev=1)) == ()
+    assert (
+        _tel.sample_disks(("/",), statvfs=lambda p: _vfs(0, 0), stat=lambda p: _NS(st_dev=1)) == ()
+    )
+
+
+def test_history_bounded_and_interval() -> None:
+    now = [0.0]
+    hist = _tel.TelemetryHistory(maxlen=3, min_interval_s=10.0, clock=lambda: now[0])
+    assert len(hist.record(1, 1, 1, 1)) == 1
+    now[0] = 5.0
+    assert len(hist.record(2, 2, 2, 2)) == 1
+    out = hist.record(0, 0, 0, 0)
+    for i in range(10):
+        now[0] += 10.0
+        out = hist.record(i, 0, 0, 0)
+    assert len(out) == 3
+    assert out[-1].cpu_pct == 9
+
+
+def test_cgroup_sampler_includes_disks_and_history(tmp_path: Path) -> None:
+    sampler = _tel.CgroupTelemetrySampler(
+        tmp_path,
+        tmp_path / "meminfo",
+        statvfs=lambda p: _vfs(100, 5),
+        stat=lambda p: _NS(st_dev=1),
+    )
+    (tmp_path / "memory.current").write_text("100\n")
+    (tmp_path / "memory.max").write_text("1000\n")
+    snap = sampler.sample()
+    assert snap.disk_pressure is True
+    assert snap.disks and snap.history
+    assert snap.history[0].disk_used_pct == 95.0
+
+
+def test_host_sampler_full(tmp_path: Path) -> None:
+    stat = tmp_path / "stat"
+    mem = tmp_path / "meminfo"
+    mem.write_text("MemTotal: 1000 kB\nMemAvailable: 250 kB\nSwapTotal: 100 kB\nSwapFree: 50 kB\n")
+    stat.write_text("cpu  100 0 100 800 0 0 0 0\n")
+    s = _tel.HostTelemetrySampler(
+        stat,
+        mem,
+        hostname=lambda: "vm1",
+        statvfs=lambda p: _vfs(100, 50),
+        stat=lambda p: _NS(st_dev=1),
+    )
+    first = s.sample()
+    assert first.available and first.hostname == "vm1"
+    assert first.cpu_pct is None
+    assert first.mem_pct == 75.0 and first.swap_pct == 50.0
+    stat.write_text("cpu  200 0 200 1000 0 0 0 0\n")
+    second = s.sample()
+    assert second.cpu_pct == 50.0
+    assert len(second.disks) == 1 and second.disk_pressure is False
+    assert len(second.history) >= 1
+
+
+def test_host_sampler_degrades(tmp_path: Path) -> None:
+    def bad(_p: str) -> _NS:
+        raise OSError
+
+    s = _tel.HostTelemetrySampler(
+        tmp_path / "x", tmp_path / "y", statvfs=bad, stat=bad, hostname=lambda: "h"
+    )
+    snap = s.sample()
+    assert snap.available is False and snap.error
+
+    (tmp_path / "stat").write_text("garbage\n")
+
+    def bad_hostname() -> str:
+        raise ZeroDivisionError
+
+    s2 = _tel.HostTelemetrySampler(
+        tmp_path / "stat", tmp_path / "y", statvfs=bad, stat=bad, hostname=bad_hostname
+    )
+    assert s2.sample().available is False
+    (tmp_path / "stat").write_text("cpu a b\n")
+    assert s2._cpu_totals() is None
+    (tmp_path / "stat").write_text("cpu 1 2\n")
+    assert s2._cpu_totals() is None
+
+
+def test_cgroup_disk_only_snapshot(tmp_path: Path) -> None:
+    sampler = _tel.CgroupTelemetrySampler(
+        tmp_path / "nope",
+        tmp_path / "nada",
+        statvfs=lambda p: _vfs(100, 2),
+        stat=lambda p: _NS(st_dev=1),
+    )
+    snap = sampler.sample()
+    assert snap.available is True
+    assert snap.disks and snap.disk_pressure is True
+    assert snap.history and snap.history[0].disk_used_pct == 98.0
+
+
+def test_sample_disks_threshold_uses_unrounded_values() -> None:
+    vfs = _NS(
+        f_frsize=1,
+        f_bsize=1,
+        f_blocks=10 * _GIB,
+        f_bfree=int(4.999 * _GIB),
+        f_bavail=int(4.999 * _GIB),
+    )
+    disks = _tel.sample_disks(
+        ("/",),
+        statvfs=lambda p: vfs,
+        stat=lambda p: _NS(st_dev=1),
+        disk_warn_pct=99.0,
+    )
+    assert disks[0].free_gb == 5.0
+    assert disks[0].low_disk is True
+
+
+def test_host_swap_only_is_available(tmp_path: Path) -> None:
+    mem = tmp_path / "meminfo"
+    mem.write_text("SwapTotal: 100 kB\nSwapFree: 40 kB\n")
+
+    def bad(_p: str) -> _NS:
+        raise OSError
+
+    s = _tel.HostTelemetrySampler(tmp_path / "x", mem, statvfs=bad, stat=bad, hostname=lambda: "h")
+    snap = s.sample()
+    assert snap.available is True
+    assert snap.swap_pct == 60.0
+    assert snap.history and snap.history[0].swap_pct == 60.0
+
+
+def test_host_cpu_baseline_not_overwritten_by_stale_read(tmp_path: Path) -> None:
+    stat = tmp_path / "stat"
+    stat.write_text("cpu  100 0 100 800 0 0 0 0\n")
+    s = _tel.HostTelemetrySampler(stat, tmp_path / "m", hostname=lambda: "h")
+    orig = s._cpu_totals
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow() -> tuple[int, int] | None:
+        out = orig()
+        entered.set()
+        release.wait(2)
+        return out
+
+    s._cpu_totals = slow  # type: ignore[method-assign]
+    t = threading.Thread(target=s._cpu_pct)
+    t.start()
+    assert entered.wait(2)
+    s._cpu_totals = orig  # type: ignore[method-assign]
+    stat.write_text("cpu  100 0 100 1800 0 0 0 0\n")
+    done: list[float | None] = []
+    t2 = threading.Thread(target=lambda: done.append(s._cpu_pct()))
+    t2.start()
+    release.set()
+    t.join()
+    t2.join()
+    assert s._prev == (2000, 1800)
+    stat.write_text("cpu  100 0 100 2800 0 0 0 0\n")
+    assert s._cpu_pct() == 0.0
