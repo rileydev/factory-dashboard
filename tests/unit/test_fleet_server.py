@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import os
 import socket
@@ -652,3 +654,64 @@ def test_parser_error_has_security_headers_and_does_not_echo_request(
     assert headers.startswith(b"HTTP/1.1 400 Bad Request\r\n")
     assert json.loads(body)["type"] == "invalid_request"
     _assert_no_credentials(headers + body)
+
+
+def test_analytics_json_csv_and_errors(
+    config: DashboardConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from factory_dashboard.fleet_server import fleet_analytics_csv
+
+    app = FleetApp(config)
+    assert app.host_sampler is not None
+    assert FleetApp(config, host_telemetry=False).host_sampler is None
+    data = {
+        "projects": [
+            {"slug": "=cmd", "repo_slug": "r", "total_tasks": 2, "litellm_spend_usd": None}
+        ],
+        "hourly": [{"bucket": "h", "runs": 1}],
+    }
+    text = fleet_analytics_csv(data, "projects")
+    assert text.splitlines()[1].startswith("'=cmd,r,2,")
+    assert fleet_analytics_csv(data, "tasks").count("\n") == 1
+
+    with _running(create_fleet_server(config, app=app)) as server:
+        external = {"Host": _EXTERNAL, "X-Forwarded-Prefix": _PREFIX}
+        response, body = _request(server, f"{_PREFIX}/api/fleet/analytics", headers=external)
+        assert response.status == 200
+        assert json.loads(body)["schema_version"] == "factory-dashboard.fleet-analytics.v1"
+        _assert_no_credentials(body)
+        for view in ("projects", "tasks", "epics", "hourly", "daily", "monthly"):
+            response, body = _request(
+                server, f"{_PREFIX}/api/fleet/analytics.csv?view={view}", headers=external
+            )
+            assert response.status == 200
+            assert response.getheader("Content-Type") == "text/csv; charset=utf-8"
+            assert view in response.getheader("Content-Disposition", "")
+            _assert_no_credentials(body)
+        for query in ("?view=bogus", "?view=tasks&view=epics"):
+            response, body = _request(server, f"/api/fleet/analytics.csv{query}")
+            _assert_problem_status(response, body, 400)
+        response, body = _request(server, "/api/fleet/analytics", method="POST")
+        assert response.status == 405
+        response, body = _request(server, "/api/fleet/overview")
+        assert json.loads(body)["host"] is not None
+        response, _ = _request(server, "/api/fleet/analytics", headers={"Host": "evil.test"})
+        assert response.status == 421
+
+
+def test_fleet_analytics_csv_preserves_line_breaks_and_formula_like_text() -> None:
+    from factory_dashboard.fleet_server import fleet_analytics_csv
+
+    titles = ["First line\rSecond line", "First line\nSecond line", "  =draft", "\nDraft"]
+    data = {"tasks": [{"title": title, "total_wall_s": 10} for title in titles]}
+    body = fleet_analytics_csv(data, "tasks")
+    rows = list(csv.DictReader(io.StringIO(body, newline="")))
+
+    assert [row["title"] for row in rows] == [*titles[:2], "'  =draft", "'\nDraft"]
+    assert [row["total_wall_s"] for row in rows] == ["10"] * len(titles)
+
+
+def _assert_problem_status(response: HTTPResponse, body: bytes, status: int) -> None:
+    assert response.status == status
+    assert response.getheader("Content-Type") == "application/problem+json"
+    assert json.loads(body)["status"] == status

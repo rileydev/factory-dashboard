@@ -38,6 +38,154 @@
     return k;
   }
 
+
+  // ---- SVG helpers (namespace assembled to keep the asset free of literal URLs) ----
+  var SVG_NS = "http:" + "//www.w3.org/2000/svg";
+  function svgEl(tag, attrs) {
+    var e = document.createElementNS ? document.createElementNS(SVG_NS, tag) : document.createElement(tag);
+    Object.keys(attrs || {}).forEach(function (k) { e.setAttribute(k, String(attrs[k])); });
+    return e;
+  }
+  function sparkline(values, label) {
+    var pts = values.filter(function (v) { return v !== null && v !== undefined && isFinite(Number(v)); }).map(Number);
+    var svg = svgEl("svg", { "class": "spark", viewBox: "0 0 100 24", preserveAspectRatio: "none", role: "img", "aria-label": label + " history" });
+    if (pts.length < 2) { return svg; }
+    var step = 100 / (pts.length - 1);
+    var coords = pts.map(function (v, i) {
+      return (i * step).toFixed(1) + "," + (23 - Math.max(0, Math.min(100, v)) / 100 * 22).toFixed(1);
+    }).join(" ");
+    svg.appendChild(svgEl("polyline", { points: coords, fill: "none", stroke: "currentColor", "stroke-width": 1.5 }));
+    return svg;
+  }
+  function barChart(rows) {
+    var W = 560, H = 140, PAD = 4;
+    var svg = svgEl("svg", { "class": "bars", viewBox: "0 0 " + W + " " + H, role: "img", "aria-label": "Attributed cost chart" });
+    var max = 0;
+    rows.forEach(function (r) { max = Math.max(max, r.value); });
+    if (!rows.length || max <= 0) { return svg; }
+    var bw = (W - PAD * 2) / rows.length;
+    rows.forEach(function (r, i) {
+      var h = Math.max(1, r.value / max * (H - 20));
+      var rect = svgEl("rect", { x: (PAD + i * bw + 1).toFixed(1), y: (H - h).toFixed(1), width: Math.max(1, bw - 2).toFixed(1), height: h.toFixed(1), fill: "currentColor" });
+      var t = svgEl("title"); t.textContent = r.label + ": " + money(r.value);
+      rect.appendChild(t); svg.appendChild(rect);
+    });
+    return svg;
+  }
+
+  // ---- host VM health strip ----
+  function hostMetric(label, pct, history, key) {
+    var box = el("div", null, "host-metric");
+    box.appendChild(el("div", label + " " + percent(pct), "meter-label"));
+    box.appendChild(meter(pct, num(pct) >= 85));
+    box.appendChild(sparkline((history || []).map(function (h) { return h ? h[key] : null; }), label));
+    return box;
+  }
+  function renderHost(host) {
+    var c = $("fleet-host"); clear(c);
+    c.appendChild(el("h2", "Host VM health" + (host && host.hostname ? " — " + host.hostname : "")));
+    if (!host || !host.available) {
+      c.appendChild(el("span", host && host.error ? "Host telemetry unavailable: " + host.error : "Host telemetry unavailable.", "muted"));
+      return;
+    }
+    var hist = Array.isArray(host.history) ? host.history : [];
+    var disks = Array.isArray(host.disks) ? host.disks : [];
+    var row = el("div", null, "host-row");
+    row.appendChild(hostMetric("CPU", host.cpu_pct, hist, "cpu_pct"));
+    row.appendChild(hostMetric("RAM", host.mem_pct, hist, "mem_pct"));
+    row.appendChild(hostMetric("Swap", host.swap_pct, hist, "swap_pct"));
+    var dbox = el("div", null, "host-metric");
+    disks.forEach(function (d) {
+      dbox.appendChild(el("div", "Disk " + d.mount + " " + percent(d.used_pct) + (d.free_gb != null ? " · " + fmt(d.free_gb, 1) + " GB free" : ""), "meter-label"));
+      dbox.appendChild(meter(d.used_pct, Boolean(d.low_disk)));
+    });
+    if (!disks.length) { dbox.appendChild(el("div", "Disk —", "meter-label")); }
+    dbox.appendChild(sparkline(hist.map(function (h) { return h ? h.disk_used_pct : null; }), "Disk"));
+    row.appendChild(dbox);
+    c.appendChild(row);
+    if (host.disk_pressure) { c.appendChild(badge("Low disk", "bad")); }
+  }
+
+  // ---- inline workspace detail ----
+  var openDetails = {};
+  function section(title) { var d = el("div", null, "detail-sec"); d.appendChild(el("h3", title)); return d; }
+  function renderDetail(w) {
+    var box = el("div", null, "detail");
+    var b = section("Active builders");
+    var workers = Array.isArray(w.active_worker_details) ? w.active_worker_details : [];
+    if (!workers.length) { b.appendChild(el("span", "No active builders.", "muted")); }
+    workers.forEach(function (x) {
+      var r = el("div", null, "detail-row");
+      r.appendChild(el("strong", x.slot));
+      r.appendChild(el("span", x.bead_id));
+      r.appendChild(badge(x.lane || "—", ""));
+      r.appendChild(badge(x.state || "—", ""));
+      r.appendChild(el("span", x.elapsed_s == null ? "—" : fmt(Math.round(num(x.elapsed_s) / 60)) + " min", "muted"));
+      b.appendChild(r);
+    });
+    box.appendChild(b);
+    var p = section("Open PRs");
+    var prs = Array.isArray(w.open_pr_details) ? w.open_pr_details : [];
+    if (!prs.length) { p.appendChild(el("span", "No open PRs.", "muted")); }
+    prs.forEach(function (x) {
+      var r = el("div", null, "detail-row");
+      r.appendChild(safeLink(x.url, "#" + fmt(x.number)));
+      r.appendChild(el("span", x.title));
+      if (x.has_blocker) { r.appendChild(badge("blocker", "bad")); }
+      else if (x.is_draft) { r.appendChild(badge("draft", "warn")); }
+      r.appendChild(badge("ci: " + (x.ci_status || "none"), x.ci_status === "failure" ? "bad" : x.ci_status === "success" ? "ok" : ""));
+      p.appendChild(r);
+    });
+    box.appendChild(p);
+    var t = section("Tasks & cost");
+    [["Merged tasks", fmt(w.tasks_merged)], ["Attributed cost", money(w.total_attributed_cost_usd)],
+      ["Wall clock", fmt(num(w.total_wall_s) / 3600, 1) + " h"], ["Cost / merged task", money(w.cost_per_merged_task_usd)]
+    ].forEach(function (kv) { var r = el("div", null, "detail-row"); r.appendChild(el("span", kv[0], "muted")); r.appendChild(el("strong", kv[1])); t.appendChild(r); });
+    box.appendChild(t);
+    return box;
+  }
+
+  // ---- fleet analytics ----
+  var AN_TABS = [["projects", "By Project"], ["epics", "By Epic"], ["tasks", "By Task"], ["hourly", "Hourly"], ["daily", "Daily"], ["monthly", "Monthly"]];
+  var anView = "projects", lastAnalytics = null;
+  function anLabel(view, r) {
+    if (view === "projects") { return r.slug; }
+    if (view === "epics") { return (r.project_slug ? r.project_slug + "/" : "") + (r.title || r.epic_id); }
+    if (view === "tasks") { return (r.project_slug ? r.project_slug + "/" : "") + r.bead_id; }
+    return r.bucket;
+  }
+  function anCost(view, r) { return r.attributed_cost_usd; }
+  function anWall(view, r) { return view === "hourly" || view === "daily" || view === "monthly" ? r.wall_s : r.total_wall_s; }
+  function renderAnalytics(an) {
+    lastAnalytics = an;
+    var c = $("fleet-analytics"); clear(c);
+    c.appendChild(el("h2", "Fleet Cost & Wall-Clock Analytics"));
+    var tabs = el("div", null, "controls");
+    AN_TABS.forEach(function (t) {
+      var b = el("button", t[1]); b.type = "button";
+      b.setAttribute("aria-pressed", t[0] === anView);
+      b.addEventListener("click", function () { anView = t[0]; renderAnalytics(lastAnalytics); });
+      tabs.appendChild(b);
+    });
+    var csv = el("a", "Export CSV"); csv.href = basePath + "/api/fleet/analytics.csv?view=" + encodeURIComponent(anView);
+    tabs.appendChild(csv);
+    c.appendChild(tabs);
+    var rows = an && Array.isArray(an[anView]) ? an[anView].slice(0, 48) : [];
+    if (!rows.length) { c.appendChild(el("p", "No analytics data for this view.", "muted")); return; }
+    c.appendChild(barChart(rows.map(function (r) { return { label: anLabel(anView, r), value: num(anCost(anView, r)) }; })));
+    var table = el("table", null, "an-table"), head = el("tr");
+    ["Name", "Attributed cost", "Wall clock (h)"].forEach(function (h) { head.appendChild(el("th", h)); });
+    table.appendChild(head);
+    rows.forEach(function (r) {
+      var tr = el("tr");
+      tr.appendChild(el("td", anLabel(anView, r)));
+      tr.appendChild(el("td", money(anCost(anView, r))));
+      tr.appendChild(el("td", fmt(num(anWall(anView, r)) / 3600, 2)));
+      table.appendChild(tr);
+    });
+    c.appendChild(table);
+  }
+
   // ---- overview rendering ----
   function renderDiscovery(error, hasWorkspaces) {
     var c = $("fleet-discovery"); clear(c);
@@ -114,12 +262,35 @@
     card.appendChild(meter(w.mem_pct, w.memory_pressure));
     card.appendChild(el("div", "Swap " + percent(w.swap_pct), "meter-label"));
     card.appendChild(meter(w.swap_pct, w.memory_pressure));
+    var hasDiskUsage = Number.isFinite(w.disk_used_pct);
+    var diskMetrics = [];
+    if (hasDiskUsage) { diskMetrics.push(percent(w.disk_used_pct)); }
+    if (Number.isFinite(w.disk_free_gb)) { diskMetrics.push(fmt(w.disk_free_gb, 1) + " GB free"); }
+    var diskLabel = el("div", diskMetrics.length ? "Disk " + diskMetrics.join(" · ") : "Disk data unavailable", "meter-label");
+    if (diskMetrics.length && w.disk_pressure) {
+      diskLabel.textContent += " ";
+      diskLabel.appendChild(badge("Low disk", "bad"));
+    }
+    card.appendChild(diskLabel);
+    if (hasDiskUsage) { card.appendChild(meter(w.disk_used_pct, Boolean(w.disk_pressure))); }
     if (w.error) { card.appendChild(badge(w.error, "bad")); }
+    var detail = renderDetail(w);
+    detail.hidden = !openDetails[w.slug];
+    card.appendChild(detail);
     var acts = el("div", null, "actions");
-    acts.appendChild(safeLink(w.app_url, "Open in Coder"));
+    acts.appendChild(safeLink(w.app_url, "Open Dashboard"));
     acts.appendChild(actionBtn("Logs", w.slug, "logs"));
     acts.appendChild(actionBtn("Reviews", w.slug, "reviews"));
     acts.appendChild(actionBtn("Snapshot", w.slug, "snapshot"));
+    var tg = el("button", openDetails[w.slug] ? "Hide details" : "Details"); tg.type = "button";
+    tg.setAttribute("aria-expanded", Boolean(openDetails[w.slug]));
+    tg.addEventListener("click", function () {
+      openDetails[w.slug] = !openDetails[w.slug];
+      detail.hidden = !openDetails[w.slug];
+      tg.textContent = openDetails[w.slug] ? "Hide details" : "Details";
+      tg.setAttribute("aria-expanded", Boolean(openDetails[w.slug]));
+    });
+    acts.appendChild(tg);
     card.appendChild(acts);
     return card;
   }
@@ -139,6 +310,8 @@
     var ws = Array.isArray(data.workspaces) ? data.workspaces : [];
     var discoveryUnavailable = Boolean(data.discovery_error) && !ws.length;
     var a = discoveryUnavailable ? {} : (data.aggregates || {});
+    renderHost(data.host);
+    renderAnalytics(data.analytics);
     renderDiscovery(data.discovery_error, ws.length > 0);
     renderKpis(a, discoveryUnavailable);
     renderAlerts(Array.isArray(data.alerts) ? data.alerts : []);

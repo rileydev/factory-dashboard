@@ -197,10 +197,17 @@
     if (!t.available) { put("telemetry", unavailable(t, "telemetry")); }
     else {
       var tw = el("div");
-      var cpuSampling = t.cpu_pct === null || t.cpu_pct === undefined;
-      tw.appendChild(meter("CPU", cpuSampling ? 0 : t.cpu_pct, cpuSampling
-        ? "sampling… (of " + fmt(t.cpu_quota_cores) + " cores, throttled " + fmt(t.cpu_nr_throttled) + ")"
-        : fmt(t.cpu_pct) + "% of " + fmt(t.cpu_quota_cores) + " cores, throttled " + fmt(t.cpu_nr_throttled)));
+      var hasCpuSample = Number.isFinite(t.cpu_pct);
+      var hasCpuQuota = Number.isFinite(t.cpu_quota_cores) && t.cpu_quota_cores > 0;
+      var cpuText = "sampling…";
+      if (hasCpuSample) {
+        // The sampler already normalizes cpu_pct when a quota is available.
+        cpuText = fmt(t.cpu_pct) + "%" + (hasCpuQuota ? " of " + t.cpu_quota_cores + " cores" : " aggregate");
+      }
+      if (Number.isFinite(t.cpu_nr_throttled)) { cpuText += ", throttled " + fmt(t.cpu_nr_throttled); }
+      tw.appendChild(hasCpuSample && hasCpuQuota
+        ? meter("CPU", t.cpu_pct, cpuText)
+        : el("div", "CPU: " + cpuText, "row"));
       tw.appendChild(meter("RAM", t.mem_pct, fmt(t.mem_used_mb, 0) + " / " + fmt(t.mem_limit_mb, 0) + " MB (avail " + fmt(t.mem_avail_mb, 0) + " MB)"));
       tw.appendChild(meter("Swap", t.swap_pct, fmt(t.swap_used_mb, 0) + " / " + fmt(t.swap_limit_mb, 0) + " MB"));
       put("telemetry", tw);

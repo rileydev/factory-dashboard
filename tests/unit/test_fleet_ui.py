@@ -16,6 +16,8 @@ ASSETS = ("fleet.html", "fleet.css", "fleet.js")
 UNSAFE_SINKS = ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(")
 DOM_IDS = (
     "fleet-header",
+    "fleet-host",
+    "fleet-analytics",
     "fleet-discovery",
     "fleet-kpis",
     "fleet-alerts",
@@ -386,3 +388,67 @@ def test_css_palette_and_components() -> None:
         ".log",
     ):
         assert token in css
+
+
+def test_host_strip_disk_detail_and_analytics_render() -> None:
+    _run_fleet_js("""
+const { get, publish } = startFleet('/@o/w/apps/fleet/', '');
+const ws = {
+  slug: 'a', workspace_name: 'A', disk_used_pct: 91, disk_free_gb: 3.2, disk_pressure: true,
+  active_worker_details: [{ slot: 's1', bead_id: 'fd-1', lane: 'L', state: 'run', elapsed_s: 120 }],
+  open_pr_details: [{ number: 7, title: 'T', is_draft: true, ci_status: 'success' },
+                    { number: 8, title: 'U', has_blocker: true }],
+  tasks_merged: 2, total_attributed_cost_usd: 1.5, total_wall_s: 7200,
+};
+const host = {
+  available: true, hostname: 'h', cpu_pct: 10, mem_pct: 20, swap_pct: 0,
+  disks: [{ mount: '/', used_pct: 90, free_gb: 2, low_disk: true }], disk_pressure: true,
+  history: [
+    { cpu_pct: 1, mem_pct: 2, swap_pct: 3, disk_used_pct: 4 },
+    { cpu_pct: 5, mem_pct: 6, swap_pct: 7, disk_used_pct: 8 },
+  ],
+};
+const analytics = { projects: [{ slug: 'a', attributed_cost_usd: 2, total_wall_s: 3600 }],
+  hourly: [{ bucket: 'b', attributed_cost_usd: 1, wall_s: 60 }] };
+publish({ workspaces: [ws], host, analytics });
+const hostBox = get('fleet-host');
+assert.equal(hostBox.children[0].textContent, 'Host VM health — h');
+assert.equal(hostBox.children.at(-1).textContent, 'Low disk');
+const card = get('fleet-workspaces').children[1].firstChild;
+const detail = card.children.at(-2), acts = card.children.at(-1);
+assert.equal(detail.hidden, true);
+const toggle = acts.children.at(-1);
+toggle.click();
+assert.equal(detail.hidden, false);
+assert.equal(toggle.textContent, 'Hide details');
+assert.equal(acts.children[0].textContent, 'Open Dashboard');
+const an = get('fleet-analytics');
+const tabs = an.children[1];
+assert.equal(tabs.children.length, 7);
+assert.equal(tabs.children.at(-1).href, '/@o/w/apps/fleet/api/fleet/analytics.csv?view=projects');
+tabs.children[3].click();
+assert.equal(get('fleet-analytics').children[1].children.at(-1).href.endsWith('view=hourly'), true);
+publish({ workspaces: [], host: { available: false, error: 'x' } });
+assert.equal(get('fleet-host').children[1].textContent, 'Host telemetry unavailable: x');
+""")
+
+
+def test_workspace_disk_meters_are_bound_to_each_card() -> None:
+    _run_fleet_js("""
+const { get, publish } = startFleet();
+publish({ workspaces: [
+  { slug: 'hot', disk_used_pct: 92, disk_free_gb: 3.2, disk_pressure: true },
+  { slug: 'empty', disk_used_pct: 0, disk_free_gb: 80, disk_pressure: false },
+  { slug: 'missing', disk_used_pct: null, disk_free_gb: null },
+] });
+const [hot, empty, missing] = get('fleet-workspaces').children[1].children;
+const hotLabel = hot.children.find((e) => e.textContent?.startsWith('Disk 92.0% · 3.2 GB free'));
+assert.equal(hotLabel.firstChild.textContent, 'Low disk');
+const meters = (card) => card.children.filter((e) => e.className?.split(' ')[0] === 'meter');
+assert.equal(meters(hot).at(-1).firstChild.style.width, '92%');
+const emptyLabel = empty.children.find((e) => e.textContent === 'Disk 0.0% · 80.0 GB free');
+assert.equal(emptyLabel.children.length, 0);
+assert.equal(meters(empty).at(-1).firstChild.style.width, '0%');
+assert.equal(missing.children.some((e) => e.textContent === 'Disk data unavailable'), true);
+assert.equal(meters(missing).length, 3);
+""")

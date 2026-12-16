@@ -135,6 +135,10 @@ def _float(value: Any, default: float = 0.0) -> float:
 def _extract_disk(tel: dict[str, Any]) -> tuple[float | None, float | None, bool]:
     """Return ``(disk_used_pct, disk_free_gb, disk_pressure)`` from workspace telemetry."""
     mounts = [d for d in _list(tel.get("disks")) if isinstance(d, dict)]
+    workspace_path = _str(tel.get("workspace_disk_path"))
+    if workspace_path:
+        disk = next((d for d in mounts if d.get("mount") == workspace_path), {})
+        return _num(disk.get("used_pct")), _num(disk.get("free_gb")), bool(disk.get("low_disk"))
     used = [v for d in mounts if (v := _num(d.get("used_pct"))) is not None]
     free = [v for d in mounts if (v := _num(d.get("free_gb"))) is not None]
     pressure = bool(tel.get("disk_pressure")) or any(bool(d.get("low_disk")) for d in mounts)

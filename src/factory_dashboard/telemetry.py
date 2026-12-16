@@ -312,6 +312,7 @@ class CgroupTelemetrySampler:
         clock: Callable[[], float] | None = None,
         *,
         disk_paths: Sequence[str] = DEFAULT_DISK_PATHS,
+        workspace_disk_path: str = "",
         statvfs: Callable[[str], Any] | None = None,
         stat: Callable[[str], Any] | None = None,
         disk_warn_pct: float = 85.0,
@@ -322,7 +323,11 @@ class CgroupTelemetrySampler:
         self._root = cgroup_root
         self._meminfo = meminfo_path
         self._clock = clock or time.monotonic
-        self._disk_paths = tuple(disk_paths)
+        self._workspace_disk_path = workspace_disk_path
+        # Sample the workspace first so it keeps its path when devices are deduplicated.
+        self._disk_paths = (
+            (workspace_disk_path, *disk_paths) if workspace_disk_path else tuple(disk_paths)
+        )
         self._statvfs = statvfs
         self._stat = stat
         self._warn_pct = disk_warn_pct
@@ -499,6 +504,7 @@ class CgroupTelemetrySampler:
                 disk_pressure=any(d.low_disk for d in disks),
                 history=history,
                 shared_disk_mounts=shared_mounts,
+                workspace_disk_path=self._workspace_disk_path,
             )
             if cpu_pct is not None:
                 with self._lock:
@@ -749,7 +755,9 @@ class TelemetryService:
         self._runner = runner
         self._opener = opener
         self._clock = clock or time.monotonic
-        self._sampler = sampler or CgroupTelemetrySampler(clock=self._clock)
+        self._sampler = sampler or CgroupTelemetrySampler(
+            clock=self._clock, workspace_disk_path=str(repo_dir.absolute())
+        )
         self._beads: tuple[float, BeadsBacklog] | None = None
         self._budget: tuple[float, BudgetSnapshot] | None = None
 
