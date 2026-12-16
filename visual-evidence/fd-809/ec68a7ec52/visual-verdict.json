@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "verdict": "PASS",
+  "deterministic_ok": true,
+  "vlm_verdict": "PASS",
+  "model": "gpt-6.2-astra",
+  "bead_id": "fd-809",
+  "ts_utc": "2026-12-16T06:18:36Z",
+  "totals": {
+    "captures": 4,
+    "console_errors": 0,
+    "page_errors": 0,
+    "axe_blocking": 0,
+    "axe_warnings": 0
+  },
+  "captures": [
+    {
+      "index": 1,
+      "route": "/",
+      "viewport": "1440x900",
+      "label": "Desktop",
+      "file": "desktop.png",
+      "sha256": "f13ea05359cf1d8009c95ef6d827ddca817b4e91e381c2d3af22a2d8e9119388",
+      "size_bytes": 198494,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    },
+    {
+      "index": 2,
+      "route": "/",
+      "viewport": "390x844",
+      "label": "Mobile",
+      "file": "mobile.png",
+      "sha256": "b511f7a111712fdfc319c3171f8faeab25d0745700aa21a08bddf10a051d64e2",
+      "size_bytes": 239528,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    },
+    {
+      "index": 3,
+      "route": "/fleet",
+      "viewport": "1440x900",
+      "label": "Fleet Desktop",
+      "file": "fleet-desktop.png",
+      "sha256": "9a66acdf431b98a85d805ae3e191fc8c996716970fa2e83819c0d459a435ed45",
+      "size_bytes": 95389,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    },
+    {
+      "index": 4,
+      "route": "/fleet",
+      "viewport": "390x844",
+      "label": "Fleet Mobile",
+      "file": "fleet-mobile.png",
+      "sha256": "d77d878fc4f4e94d74c88413b87fbffbd32112f4aa9e3b81c6eaab16380534a4",
+      "size_bytes": 118140,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    }
+  ],
+  "defects": [],
+  "summary": "Both routes render cleanly on desktop and mobile. On /fleet, the KPI strip reflows into two columns and factory cards stack vertically, with alerts, meter labels, and drill-down buttons visible without clipping or overlap.",
+  "summary_md": "### Visual Judge Verdict: **PASS**\n- **Deterministic:** `PASS` | **VLM (`gpt-6.2-astra`):** `PASS` | **Captures:** `4` (console: `0`, page: `0`, axe-blocking: `0`, axe-warnings: `0`)\n- **Summary:** Both routes render cleanly on desktop and mobile. On /fleet, the KPI strip reflows into two columns and factory cards stack vertically, with alerts, meter labels, and drill-down buttons visible without clipping or overlap."
+}
