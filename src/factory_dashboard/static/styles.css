@@ -30,3 +30,16 @@ button { cursor:pointer; } button:hover { border-color:var(--acc); }
 .drawer-head { display:flex; justify-content:space-between; align-items:center; }
 pre { background:var(--bg); border:1px solid var(--bd); padding:8px; white-space:pre-wrap; word-break:break-word; }
 a { color:var(--acc); }
+@media (max-width: 720px) {
+  main { padding: 10px; gap: 12px; }
+  .panel { padding: 10px 12px; }
+  .link { margin-left: 0; }
+  table, thead, tbody, tr, td { display: block; width: 100%; }
+  thead { display: none; }
+  tbody tr { background: var(--bg); border: 1px solid var(--bd); border-radius: 6px; padding: 8px 10px; margin-bottom: 8px; }
+  tbody tr:last-child { margin-bottom: 0; }
+  td { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; padding: 4px 0; border-bottom: 1px solid rgba(48,54,61,0.5); white-space: normal; word-break: break-word; text-align: right; }
+  td:last-child { border-bottom: none; }
+  td[data-label]::before { content: attr(data-label); color: var(--mut); font-weight: 500; text-align: left; flex: 0 0 auto; }
+  td[colspan] { justify-content: center; text-align: center; }
+}
