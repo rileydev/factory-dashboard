@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "verdict": "PASS",
+  "deterministic_ok": true,
+  "vlm_verdict": "PASS",
+  "model": "gpt-6.2-astra",
+  "bead_id": "fd-e7h",
+  "ts_utc": "2026-12-16T18:22:36Z",
+  "totals": {
+    "captures": 4,
+    "console_errors": 0,
+    "page_errors": 0,
+    "axe_blocking": 0,
+    "axe_warnings": 0
+  },
+  "captures": [
+    {
+      "index": 1,
+      "route": "/",
+      "viewport": "1440x900",
+      "label": "Desktop",
+      "file": "desktop.png",
+      "sha256": "627e1ede396abf9def2a3f34cdaf958f01eedece71f83196266a3476743a8e84",
+      "size_bytes": 197233,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    },
+    {
+      "index": 2,
+      "route": "/",
+      "viewport": "390x844",
+      "label": "Mobile",
+      "file": "mobile.png",
+      "sha256": "67b8a85cc2416647031f36b990c4b3027ca7e15946eb6a5561dd71720a7cbe8a",
+      "size_bytes": 238470,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    },
+    {
+      "index": 3,
+      "route": "/fleet",
+      "viewport": "1440x900",
+      "label": "Fleet Desktop",
+      "file": "fleet-desktop.png",
+      "sha256": "66fcd96656ee2778840702426458f6b4aa3a39d6f3f68a5389f5b12cd9417e94",
+      "size_bytes": 133322,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    },
+    {
+      "index": 4,
+      "route": "/fleet",
+      "viewport": "390x844",
+      "label": "Fleet Mobile",
+      "file": "fleet-mobile.png",
+      "sha256": "295544cf408d585541c86e01e60eb2cc475cc5bb4f108b672a41f4fc15a52281",
+      "size_bytes": 162546,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    }
+  ],
+  "defects": [],
+  "summary": "Both routes render cleanly on desktop and mobile, with no visible clipping, overlap, or error states. The Fleet captures show host health metrics, workspace disk status and Details controls, and an analytics chart with view tabs and CSV export.",
+  "summary_md": "### Visual Judge Verdict: **PASS**\n- **Deterministic:** `PASS` | **VLM (`gpt-6.2-astra`):** `PASS` | **Captures:** `4` (console: `0`, page: `0`, axe-blocking: `0`, axe-warnings: `0`)\n- **Summary:** Both routes render cleanly on desktop and mobile, with no visible clipping, overlap, or error states. The Fleet captures show host health metrics, workspace disk status and Details controls, and an analytics chart with view tabs and CSV export."
+}
