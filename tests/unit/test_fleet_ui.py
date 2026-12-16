@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -508,3 +509,196 @@ assert.equal(meters(empty).at(-1).firstChild.style.width, '0%');
 assert.equal(missing.children.some((e) => e.textContent === 'Disk data unavailable'), true);
 assert.equal(meters(missing).length, 3);
 """)
+
+
+def test_outcomes_mission_control_in_browser(tmp_path: Path) -> None:
+    if not (node := shutil.which("node")):
+        pytest.skip("Node.js unavailable")
+    env = os.environ.copy()
+    modules = Path(
+        env.get("GC_VISUAL_NODE_MODULES", "/home/dev/.local/share/gc-visual-pw/node_modules")
+    )
+    if modules.is_dir():
+        env["NODE_PATH"] = str(modules) + os.pathsep + env.get("NODE_PATH", "")
+    browsers = Path("/home/dev/.cache/ms-playwright")
+    if browsers.is_dir():
+        env.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(browsers))
+    available = subprocess.run(
+        [node, "-e", "require.resolve('playwright'); require.resolve('@axe-core/playwright')"],
+        env=env,
+        capture_output=True,
+        check=False,
+    )
+    if available.returncode:
+        pytest.skip("Playwright and axe browser packages unavailable")
+
+    script = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const { chromium } = require("playwright");
+const AxeBuilder = require("@axe-core/playwright").default;
+const [staticDir, outputDir] = process.argv.slice(1);
+const stamp = "2026-12-16T19:00:00Z";
+const scorecard = {
+  speed: { bead_lead_p50_s: 600, bead_lead_p90_s: 5400, flow_efficiency_pct: 40 },
+  quality: { matured_n: 0, draft_bounce_pct: 20 },
+  autonomy: { tar_pct: 50, manual_line_share_pct: 10, gate_relaxed: true,
+    ladder: { L0: 2, L1: 1, L2: 1, L3: 1, L4: 1 } },
+  economics: { c_direct_per_outcome_usd: 5, c_direct_per_convoy_usd: 40,
+    h_proxy_min_per_outcome: 12, hours_saved_band: { p20: 2, p50: 5, p80: 8 },
+    rework_multiplier: 1.5, unattributed_spend_pct: 10 },
+  investment: { features_pct: 50, bugs_pct: 10, debt_pct: 10, ktlo_pct: 20, unclassified_pct: 10 },
+  capacity: { convoy_say_do_pct: 80, scope_creep_pct: 20,
+    binding_constraint: "HUMAN_BANDWIDTH_BOUND" },
+  governance: { a4_config_pct: 100, retired_model_calls: 2, gh_hosted_minutes: 5, chair_skew: 0.75,
+    chair_disagreement_pct: 30 },
+};
+const data = {
+  schema_version: "factory-outcomes.v1", window_days: 30, scorecard,
+  workspaces: [{ slug: "alpha", status: "available", scorecard },
+    { slug: "legacy", status: "unsupported" }],
+  stage_funnel: [{ stage_name: "ready_to_claim_queue_wait", p50_s: 120, p90_s: 240 },
+    { stage_name: "active_delivery_cycle", p50_s: 400, p90_s: 600 }],
+  queue_aging: [{ queue: "draft_hold", depth: 2, oldest_age_s: 300,
+    pr_urls: ["javascript:globalThis.outcomesPayloadRan=true",
+      "https://example.test/owner/project/pull/12"] },
+    { queue: "auto_polishing", depth: 1 }, { queue: "exhausted_or_blocked", depth: 1 }],
+  convoys: [{ title: "Convoy release", planned_original: 5, shipped: 4, descoped: 1,
+    say_do_pct: 80, scope_creep_pct: 20, eta_utc: stamp }],
+  utilization_history: [
+    { ts_utc: "2026-12-16T18:59:55Z", busy_util_pct: 40, starvation_pct: 10, ready_backlog: 30 },
+    { ts_utc: stamp, busy_util_pct: 45, starvation_pct: 12, ready_backlog: 20 }],
+  outcomes: [{ title: "<img src=x onerror=globalThis.outcomesPayloadRan=true>",
+    autonomy_level: "L0", cohort: "agent_gc", pr_url: "javascript:alert(1)" },
+    { title: "Manual merge", autonomy_level: "L3", cohort: "human" }],
+  wave_babysitting: { pauses: 1, budget_stops: 2, circuit_breakers: 3 },
+  economics: { spend_yield: { y_first_pass_usd: 8, y_rework_usd: 4, y_zerodiff_usd: 3,
+    y_harness_usd: 2, y_abandoned_usd: 1 },
+    investment: { human_pct: { feature: 10, bug: 25, debt: 30, ktlo: 35, unclassified: 0 } } },
+};
+
+(async () => {
+  const browser = await chromium.launch({ headless: true });
+  const captures = [];
+  try {
+    for (const [kind, prefix, endpoint] of [
+      ["fleet", "/fleet", "/api/fleet/outcomes"],
+      ["workspace", "/@owner/workspace/apps/factory-dashboard", "/api/outcomes"],
+    ]) {
+      for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+        const context = await browser.newContext({ viewport });
+        const page = await context.newPage();
+        const errors = [];
+        const requests = [];
+        page.on("console", (m) => { if (m.type() === "error") errors.push(m.text()); });
+        page.on("pageerror", (e) => errors.push(e.message));
+        await page.route("**/*", async (route) => {
+          const url = new URL(route.request().url());
+          requests.push(url.pathname);
+          assert.equal(url.hostname, "dashboard.test");
+          if (url.pathname === prefix + "/") {
+            const source = kind === "fleet" ? "fleet.html" : "index.html";
+            const html = fs.readFileSync(staticDir + "/" + source, "utf8");
+            await route.fulfill({ contentType: "text/html",
+              body: html.replace("{{BASE_PATH}}", prefix) });
+          } else if (url.pathname.startsWith(prefix + "/static/")) {
+            await route.fulfill({ path: staticDir + "/" + url.pathname.split("/").at(-1) });
+          } else if (url.pathname === prefix + endpoint) {
+            const governance = { ...scorecard.governance, retired_model_calls: null };
+            const json = kind === "fleet" ? {
+              ...data, scorecard: { ...scorecard, governance: { ...governance, a4_config_pct: 0 } },
+            } : {
+              ...data, workspaces: undefined, scorecard: { ...scorecard, governance },
+            };
+            await route.fulfill({ json });
+          } else if (url.pathname.endsWith("/events") || url.pathname.endsWith("/stream")) {
+            await route.fulfill({ contentType: "text/event-stream", body: ": heartbeat\n\n" });
+          } else {
+            const json = { workspaces: [], aggregates: {}, drain: {}, workspace: {} };
+            await route.fulfill({ json });
+          }
+        });
+        await page.goto("http://dashboard.test" + prefix + "/");
+        await page.getByRole("button", { name: "Outcomes", exact: true }).click();
+        const root = page.locator("#outcomes-control");
+        await root.getByRole("heading", { name: "Executive Outcome Scorecard" }).waitFor();
+        assert.equal(await root.locator(".outcomes-kpi").count(), 6);
+        const executiveText = await root.locator("#outcomes-scorecard").innerText();
+        assert.match(executiveText, /HUMAN_BANDWIDTH_BOUND/);
+        assert.match(executiveText,
+          kind === "fleet" ? /A4 policy 0\.0% · Breach/ : /A4 policy — · Unavailable/);
+        assert.match(await root.locator(".outcomes-guardrail").innerText(), /GATE_RELAXED/);
+        assert.ok(requests.includes(prefix + endpoint));
+        const panels = ["Outcomes & Flow", "Autonomy & Quality", "Economics & Mix", "Governance"];
+        for (const panel of panels) {
+          const tab = root.getByRole("tab", { name: panel, exact: true });
+          await tab.click();
+          assert.equal(await tab.getAttribute("aria-selected"), "true");
+          const view = root.getByRole("tabpanel");
+          if (panel === panels[0]) {
+            assert.ok(await view.getByRole("img", { name: /stage duration shares/ }).count() === 2);
+            assert.ok(await view.getByRole("link", { name: "PR #12" }).isVisible());
+            assert.equal(await view.locator('a[href^="javascript:"]').count(), 0);
+          } else if (panel === panels[1]) {
+            assert.ok(await view.getByText(data.outcomes[0].title, { exact: true }).isVisible());
+            assert.equal(await view.locator("img").count(), 0);
+            assert.equal(await page.evaluate(() => globalThis.outcomesPayloadRan), undefined);
+            await view.getByRole("button", { name: "L0 2" }).click();
+            assert.equal(await view.getByText("Manual merge", { exact: true }).count(), 0);
+            await view.getByRole("button", { name: "All autonomy levels" }).click();
+            assert.ok(await view.getByText("Manual merge", { exact: true }).isVisible());
+          } else if (panel === panels[2]) {
+            const slider = view.getByRole("slider");
+            assert.equal(await slider.inputValue(), "150");
+            await slider.fill("200");
+            assert.ok(await view.getByText("$45.00", { exact: true }).isVisible());
+            await view.getByText("Assumptions", { exact: true }).click();
+            assert.ok(await view.getByText(/manual-effort priors/).isVisible());
+            await view.getByRole("combobox", { name: "Investment cohort" }).selectOption("human");
+            assert.ok(await view.getByText("Unclassified 0.0%", { exact: true }).isVisible());
+          } else {
+            const csv = view.getByRole("link", { name: "Scorecard CSV" });
+            assert.equal(await csv.getAttribute("href"), prefix + endpoint + ".csv?view=scorecard");
+            if (kind === "fleet") {
+              assert.ok(await view.getByText("Older workspace").isVisible());
+            }
+          }
+          const overflow = await page.evaluate(() =>
+            document.documentElement.scrollWidth > innerWidth + 1);
+          assert.equal(overflow, false, panel + " overflow at width " + viewport.width);
+          const axe = await new AxeBuilder({ page }).analyze();
+          assert.deepEqual(axe.violations.map((v) => [v.id, v.nodes.map((n) => n.target)]), []);
+          const filename = kind + "-" + viewport.width + "-" + panels.indexOf(panel) + ".png";
+          const file = outputDir + "/" + filename;
+          await page.screenshot({ path: file, fullPage: true });
+          captures.push({ file, panel, viewport, kind });
+        }
+        await root.getByRole("link", { name: "GATE_RELAXED" }).click();
+        assert.ok(await root.getByRole("tab", { name: "Autonomy & Quality", selected: true })
+          .isVisible());
+        await page.keyboard.press("ArrowRight");
+        assert.ok(await root.getByRole("tab", { name: "Economics & Mix", selected: true })
+          .isVisible());
+        assert.deepEqual(errors, []);
+        await context.close();
+      }
+    }
+  } finally {
+    await browser.close();
+  }
+  fs.writeFileSync(outputDir + "/outcomes-manifest.json", JSON.stringify(captures, null, 2));
+})().catch((error) => { console.error(error); process.exitCode = 1; });
+"""
+    captured = Path(env.get("FD_OUTCOMES_SCREENSHOTS", str(tmp_path)))
+    captured.mkdir(parents=True, exist_ok=True)
+    result = subprocess.run(
+        [node, "-e", script, str(STATIC), str(captured)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    if "Executable doesn't exist" in result.stderr:
+        pytest.skip("Playwright Chromium unavailable")
+    assert result.returncode == 0, result.stdout + result.stderr

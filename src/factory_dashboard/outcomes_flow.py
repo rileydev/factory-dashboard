@@ -57,9 +57,24 @@ class CIQueueEntry:
 
 @dataclass(frozen=True)
 class FleetUtilization:
-    busy_util_pct: float | None = None
-    starvation_pct: float | None = None
-    mem_throttled_pct: float | None = None
+    busy_slot_seconds: float = 0.0
+    busy_observed_slot_seconds: float = 0.0
+    starved_slot_seconds: float = 0.0
+    starvation_observed_slot_seconds: float = 0.0
+    throttled_slot_seconds: float = 0.0
+    throttling_observed_slot_seconds: float = 0.0
+
+    @property
+    def busy_util_pct(self) -> float | None:
+        return _percent(self.busy_slot_seconds, self.busy_observed_slot_seconds)
+
+    @property
+    def starvation_pct(self) -> float | None:
+        return _percent(self.starved_slot_seconds, self.starvation_observed_slot_seconds)
+
+    @property
+    def mem_throttled_pct(self) -> float | None:
+        return _percent(self.throttled_slot_seconds, self.throttling_observed_slot_seconds)
 
 
 @dataclass(frozen=True)
@@ -74,6 +89,8 @@ class FlowCapacity:
     queue_aging: tuple[QueueAgingBucket, ...]
     track_history: tuple[TrackDependency, ...]
     ci_queue_history: tuple[CIQueueEntry, ...] = ()
+    processing_s: float = 0.0
+    delivery_s: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -212,7 +229,7 @@ def _stage(name: str, values: Iterable[float]) -> StageTiming:
 def _delivery_runs(
     beads: Mapping[str, _Bead],
     runs: Iterable[RunRecord],
-    merged_at: Mapping[str, str],
+    merged_at: Mapping[str, str | None],
     now: dt.datetime,
 ) -> tuple[dict[str, list[tuple[dt.datetime, float]]], dict[str, dt.datetime | None]]:
     attempts: dict[str, list[tuple[dt.datetime, float]]] = defaultdict(list)
@@ -226,6 +243,8 @@ def _delivery_runs(
             continue
         if time is not None and math.isfinite(run.wall_s) and run.wall_s >= 0:
             attempts[run.bead_id].append((time, run.wall_s))
+        if merged_at.get(run.bead_id, "") is None:
+            continue
         if run.outcome == "merged" or run.merge_sha.strip():
             previous = merges.setdefault(run.bead_id, None)
             if time is not None and (previous is None or time > previous):
@@ -245,7 +264,7 @@ def _bead_flow(
     merge_times: Mapping[str, dt.datetime | None],
     repo_slug: str,
     now: dt.datetime,
-) -> tuple[tuple[OutcomeRecord, ...], tuple[StageTiming, ...], float | None]:
+) -> tuple[tuple[OutcomeRecord, ...], tuple[StageTiming, ...], float, float]:
     metrics: dict[str, list[float]] = {
         "bead_lead_time": [],
         "ready_to_claim_queue_wait": [],
@@ -299,7 +318,8 @@ def _bead_flow(
     return (
         tuple(outcomes),
         tuple(_stage(k, v) for k, v in metrics.items()),
-        _percent(processing, available),
+        processing,
+        available,
     )
 
 
@@ -569,9 +589,12 @@ def compute_fleet_utilization(
             starved_capacity += capacity
             starved_time += (idle + throttled) * seconds
     return FleetUtilization(
-        busy_util_pct=_percent(busy_time, busy_capacity),
-        starvation_pct=_percent(starved_time, starved_capacity),
-        mem_throttled_pct=_percent(mem_time, mem_capacity),
+        busy_slot_seconds=busy_time,
+        busy_observed_slot_seconds=busy_capacity,
+        starved_slot_seconds=starved_time,
+        starvation_observed_slot_seconds=starved_capacity,
+        throttled_slot_seconds=mem_time,
+        throttling_observed_slot_seconds=mem_capacity,
     )
 
 
@@ -695,7 +718,7 @@ def build_flow_capacity(
     prs: Iterable[FactoryPR] = (),
     drain: DrainSnapshot | None = None,
     telemetry_history: Iterable[TelemetrySample] = (),
-    merged_at: Mapping[str, str] | None = None,
+    merged_at: Mapping[str, str | None] | None = None,
     track_history: Iterable[TrackDependency] = (),
     ci_queue_history: Iterable[CIQueueEntry] = (),
     outcome_points: Mapping[str, float] | None = None,
@@ -709,7 +732,8 @@ def build_flow_capacity(
     Track intervals record membership at the cutoff, using the first observed absence
     as the removal time. CI aging starts at the first observation when the source has
     no usable entry timing and resets when the PR leaves the queue. Flow efficiency
-    sums the portion of attempts inside the delivery window. Convoy shipment requires
+    sums the portion of attempts inside the delivery window. A null entry in
+    ``merged_at`` suppresses inference from runs for that bead. Convoy shipment requires
     a closed bead with merge evidence or Gas City's delivery close reason. Track history
     retains confirmed shipments and known frozen plan weights if the bead or merge
     record disappears. Open convoys complete at the last required shipment. ETA uses
@@ -722,7 +746,9 @@ def build_flow_capacity(
     attempts, merge_times = _delivery_runs(
         beads, runs if runs is not None else drain.recent_runs, merged_at or {}, now
     )
-    outcomes, stages, efficiency = _bead_flow(beads, attempts, merge_times, drain.repo_slug, now)
+    outcomes, stages, processing_s, delivery_s = _bead_flow(
+        beads, attempts, merge_times, drain.repo_slug, now
+    )
     history = _track_history(beads, track_history, now)
     points = {key: bead.points for key, bead in beads.items() if bead.points is not None}
     points.update(
@@ -756,7 +782,7 @@ def build_flow_capacity(
             bead_lead_p50_s=lead.p50_s,
             bead_lead_p90_s=lead.p90_s,
             bead_lead_p95_s=lead.p95_s,
-            flow_efficiency_pct=efficiency,
+            flow_efficiency_pct=_percent(processing_s, delivery_s),
             n=lead.n,
         ),
         capacity=ScorecardCapacity(
@@ -783,6 +809,8 @@ def build_flow_capacity(
         outcomes=outcomes,
         convoys=convoys,
         queue_aging=queues,
+        processing_s=processing_s,
+        delivery_s=delivery_s,
         track_history=tuple(
             TrackDependency(
                 convoy,

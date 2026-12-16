@@ -793,24 +793,26 @@ def test_fleet_utilization_integrates_slot_time_and_ignores_unknown_observations
     assert util.busy_util_pct == 50
     assert util.starvation_pct == 20
     assert util.mem_throttled_pct == 10
+    assert (util.busy_slot_seconds, util.busy_observed_slot_seconds) == (300, 600)
+    assert (util.starved_slot_seconds, util.starvation_observed_slot_seconds) == (120, 600)
     assert compute_fleet_utilization(history[2:]) == FleetUtilization()
     assert compute_fleet_utilization([]) == FleetUtilization()
 
 
 def test_fleet_utilization_uses_configured_capacity_and_handles_partial_counts() -> None:
     sample = TelemetrySample(_ts(0), workers_busy=2, workers_throttled=1)
-    assert compute_fleet_utilization([sample], workers_configured=4) == FleetUtilization(
-        50, None, 25
-    )
+    util = compute_fleet_utilization([sample], workers_configured=4)
+    assert (util.busy_util_pct, util.starvation_pct, util.mem_throttled_pct) == (50, None, 25)
+    assert util.starvation_observed_slot_seconds == 0
     assert compute_fleet_utilization([sample]) == FleetUtilization()
     assert compute_fleet_utilization([sample], workers_configured=1) == FleetUtilization()
     assert (
         compute_fleet_utilization([replace(sample, workers_idle=-1)], workers_configured=4)
         == FleetUtilization()
     )
-    assert compute_fleet_utilization(
-        [replace(sample, ready_backlog=0)], workers_configured=4
-    ) == FleetUtilization(50, 0, 25)
+    util = compute_fleet_utilization([replace(sample, ready_backlog=0)], workers_configured=4)
+    assert (util.busy_util_pct, util.starvation_pct, util.mem_throttled_pct) == (50, 0, 25)
+    assert util.starvation_observed_slot_seconds == 4
 
 
 def test_complete_utilization_samples_preserve_historical_capacity_after_resize() -> None:

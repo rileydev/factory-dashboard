@@ -240,18 +240,24 @@ def _draft_polish(value: JsonObject) -> tuple[DraftPolishEntry, ...]:
     return tuple(entries)
 
 
-def _run_entries(directory_fd: int, *, require_complete: bool = False) -> Iterator[JsonObject]:
+def _run_entry_rows(directory_fd: int) -> Iterator[JsonObject | None]:
+    """Yield decoded records and mark malformed nonblank rows as gaps."""
+    with _open_file(directory_fd, "drain-runs.jsonl") as stream:
+        for line in stream:
+            entry = _decode_object(line)
+            if entry and _text(entry.get("bead_id")) and _text(entry.get("outcome")):
+                yield entry
+            elif line.strip():
+                yield None
+
+
+def _run_entries(directory_fd: int) -> Iterator[JsonObject]:
     try:
-        with _open_file(directory_fd, "drain-runs.jsonl") as stream:
-            for line in stream:
-                entry = _decode_object(line)
-                if entry and _text(entry.get("bead_id")) and _text(entry.get("outcome")):
-                    yield entry
-                elif require_complete and line.strip():
-                    raise ValueError("Invalid drain run record")
+        for entry in _run_entry_rows(directory_fd):
+            if entry is not None:
+                yield entry
     except OSError:
-        if require_complete:
-            raise
+        return
 
 
 def _run_records(directory_fd: int) -> Iterator[RunRecord]:

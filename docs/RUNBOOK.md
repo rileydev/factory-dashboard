@@ -61,3 +61,27 @@ Both the single-factory (`--print-systemd-unit` or `--install-systemd`) and flee
 `GET /api/analytics` returns the local factory's analytics as JSON. If collection fails, the response is HTTP 200 with `available: false` and an error message. The dashboard reads `drain-runs.jsonl` from its state directory and uses LiteLLM spend when budget data is available.
 
 `GET /api/analytics.csv?view=tasks` downloads `analytics-tasks.csv` as UTF-8 CSV. The `view` parameter accepts `tasks`, `epics`, `hourly`, `daily`, and `monthly`, and defaults to `tasks` when omitted. A blank or unsupported view returns HTTP 400 with the problem type `invalid_view`. Both endpoints support `HEAD`. When calling them through the Coder proxy, prepend the dashboard's base path.
+
+## 6. Outcomes Mission Control
+
+Select **Outcomes** on the workspace or Fleet dashboard. The UI refreshes every 15 seconds while the panel is open.
+
+- **Outcomes & Flow** shows stage timings, live queue aging, utilization and starvation history, and convoy delivery and forecasts.
+- **Autonomy & Quality** shows the autonomy ladder, steering and reviewer metrics, wave babysitting, and quality and survival cohorts.
+- **Economics & Mix** shows direct costs, estimated hours saved, spend yield, and investment mix for the combined, agent, and human cohorts.
+- **Governance** shows policy checks and CSV downloads. Fleet also shows the workspace coverage and governance matrix.
+
+| Scope | JSON | CSV |
+| --- | --- | --- |
+| Workspace | `GET /api/outcomes` | `GET /api/outcomes.csv` |
+| Fleet | `GET /api/fleet/outcomes` | `GET /api/fleet/outcomes.csv` |
+
+All four routes support `HEAD`. Prepend the dashboard's base path when calling through a Coder proxy. The JSON schema is `factory-outcomes.v1` and reports a rolling 30-day window alongside live queue and capacity signals. CSV downloads are UTF-8 and escape text that spreadsheets could interpret as formulas. The `view` parameter defaults to `outcomes` and also accepts `convoys` and `scorecard`. Blank, repeated, or unsupported `view` values return HTTP 400 with problem type `invalid_view`. Fleet outcomes and convoy CSVs include a `workspace_slug` column.
+
+Set `HOST_MONTHLY_COST_USD` or `--host-monthly-cost-usd` to the monthly infrastructure cost allocated to this workspace. The dashboard divides the monthly price by 730 hours and uses recorded run time within the 30-day window to estimate used and idle costs. On a shared host, supply each workspace's share of the monthly price. With no price configured, used and idle infrastructure costs are unavailable. An explicit zero reports $0 for both.
+
+Workspace JSON and CSV share a 10-second cache. When the workspace JSON exceeds the 2 MiB response budget, the server trims detail and sets `details_truncated`. Use the workspace CSV to retrieve the outcome or convoy rows before JSON trimming. Fleet polls workspace JSON on demand, so those omissions also affect Fleet detail exports. Its Outcomes cache uses `--fleet-cache-ttl-s` (8 seconds by default) and refreshes independently of the overview stream.
+
+If Fleet coverage is incomplete, start with the workspace matrix. `stopped` workspaces are skipped. `unsupported` indicates the workspace returned HTTP 404 or 501 or reported a different schema version. `unavailable` covers fetch or collection failures. Check `/api/outcomes` directly on a running workspace to distinguish an endpoint problem from a Fleet polling problem. Inspect `error` and `discovery_error` in JSON even when HTTP returns 200. Fleet returns an error when reporting workspaces disagree on `window_days`. Some aggregate percentiles are unavailable when Fleet lacks the underlying observations.
+
+For Governance isolation checks, the audit looks for `HINDSIGHT_DISABLED=1` and `HTA_JEV_GATES_ENABLED=off` across the city configuration, drain service configuration, and dashboard process environment. A missing reading appears as a dash. The Outcomes routes redact the configured `GH_TOKEN` value from JSON keys and values and from CSV data when it is present in the serving process environment.

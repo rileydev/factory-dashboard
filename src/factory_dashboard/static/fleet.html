@@ -7,15 +7,23 @@
 <title>Fleet Mission Control</title>
 <link rel="stylesheet" href="./static/fleet.css">
 </head>
-<body>
+<body class="fleet-page">
 <header id="fleet-header" class="header">
   <h1>Fleet Mission Control</h1>
   <span id="fleet-conn" class="badge connecting">connecting</span>
   <span id="fleet-updated" class="muted"></span>
   <button id="fleet-refresh" type="button">Refresh</button>
+  <button id="outcomes-toggle" type="button" aria-controls="outcomes-control" aria-expanded="false">Outcomes</button>
   <a id="fleet-overview-link" class="link" href="./api/fleet/overview">Overview (JSON)</a>
 </header>
 <main>
+  <section id="outcomes-control" class="panel outcomes" aria-labelledby="outcomes-title" hidden>
+    <h2 id="outcomes-title">Outcomes Mission Control</h2>
+    <p id="outcomes-status" class="muted" role="status"></p>
+    <div id="outcomes-scorecard"></div>
+    <div id="outcomes-tabs" class="controls" role="tablist" aria-label="Outcomes views"></div>
+    <div id="outcomes-views"></div>
+  </section>
   <section id="fleet-host" class="panel" aria-label="Host VM health"></section>
   <section id="fleet-discovery" class="panel alert-banner" aria-label="Fleet discovery" aria-live="polite" hidden></section>
   <section id="fleet-kpis" class="panel kpis" aria-label="Fleet KPIs"></section>

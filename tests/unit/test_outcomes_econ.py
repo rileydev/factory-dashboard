@@ -323,6 +323,8 @@ def test_infra_amortization_and_human_cost_sensitivity() -> None:
     assert snapshot.c_infra_idle_tax_usd == 10.0
     assert snapshot.c_direct_usd == 7.50
     assert snapshot.c_direct_by_convoy_usd == {"c": 7.50}
+    assert snapshot.c_direct_by_outcome_usd == {"a": 7.50}
+    assert snapshot.c_llm_by_outcome_usd == {"a": 4.50}
     assert snapshot.c_direct_per_outcome_point_usd == 3.75
     assert snapshot.h_proxy_min == 30
     assert snapshot.human_hourly_rate_usd == 150
@@ -330,6 +332,27 @@ def test_infra_amortization_and_human_cost_sensitivity() -> None:
     assert snapshot.c_total_estimate == CostSensitivity(52.50, 82.50, 120)
     assert snapshot.net_human_hours_saved == PercentileBand(3, 5.75, 8.5)
     assert snapshot.compute_leverage_roi == PercentileBand(60, 115, 170)
+
+
+def test_direct_cost_by_outcome_allocates_only_linked_work() -> None:
+    snapshot = build_outcomes_econ(
+        records=[
+            {"bead_id": "a", "exact_cost_usd": 10, "wall_s": 3600},
+            {"bead_id": "b", "exact_cost_usd": 20, "wall_s": 7200},
+            {"bead_id": "open", "exact_cost_usd": 30, "wall_s": 3600},
+        ],
+        outcomes=[
+            EconomicOutcome("shipment-a", bead_id="a", shipped=True),
+            EconomicOutcome("shipment-b", bead_id="b", shipped=True),
+            EconomicOutcome("shipment-c", bead_id="c", shipped=True),
+        ],
+        infra=InfraAllocation(host_monthly_cost_usd=730, workspace_share=1, window_hours=10),
+    )
+
+    assert snapshot.c_direct_usd == 64
+    assert snapshot.c_infra_idle_tax_usd == 6
+    assert snapshot.c_direct_by_outcome_usd == {"shipment-a": 11, "shipment-b": 22}
+    assert snapshot.c_llm_by_outcome_usd == {"shipment-a": 10, "shipment-b": 20}
 
 
 def test_pat_authored_drain_comments_do_not_count_as_human_time() -> None:

@@ -88,6 +88,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--pr-cache-ttl-s", type=float, default=None)
     p.add_argument("--beads-cache-ttl-s", type=float, default=None)
     p.add_argument("--budget-cache-ttl-s", type=float, default=None)
+    p.add_argument(
+        "--host-monthly-cost-usd",
+        help="Monthly infrastructure cost for this workspace (env HOST_MONTHLY_COST_USD).",
+    )
     p.add_argument("--sse-poll-interval-s", type=float, default=None)
     p.add_argument("--max-sse-clients", type=int, default=None)
     p.add_argument(
@@ -324,6 +328,12 @@ def resolve_config(
     env = os.environ if env is None else env
     base = DashboardConfig()
     fleet = bool(args.fleet or args.print_fleet_systemd_unit or args.install_fleet_systemd)
+    raw_host_cost = _pick(args.host_monthly_cost_usd, env, "HOST_MONTHLY_COST_USD", None)
+    host_cost = None
+    if raw_host_cost is not None:
+        host_cost = _parse_number(raw_host_cost, "host monthly cost", float)
+        if host_cost < 0:
+            raise ValueError("host monthly cost must be non-negative")
     port = _pick(
         args.port, env, "FACTORY_DASHBOARD_PORT", DEFAULT_FLEET_PORT if fleet else base.port
     )
@@ -382,6 +392,7 @@ def resolve_config(
         workspace_id=workspace_id,
         workspace_name=workspace_name,
         workspace_owner=workspace_owner,
+        host_monthly_cost_usd=host_cost,
         fleet_mode=fleet,
         coder_url=coder_url,
         coder_token_file=Path(coder_token_file) if coder_token_file else None,
@@ -463,6 +474,8 @@ def render_systemd_unit(
     argv.extend(
         f"--{name.replace('_', '-')}={getattr(config, name)}" for name in _RUNTIME_CONFIG_FIELDS
     )
+    if config.host_monthly_cost_usd is not None:
+        argv += ["--host-monthly-cost-usd", str(config.host_monthly_cost_usd)]
     argv += _telemetry_argv(settings or TelemetrySettings())
     exec_start = " ".join(_quote(a) for a in argv)
     return (

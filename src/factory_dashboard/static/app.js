@@ -570,6 +570,7 @@
 
   function init() {
     $("snapshot-link").href = basePath + "/api/snapshot";
+    if (window.initOutcomes) { window.initOutcomes(basePath + "/api/outcomes"); }
     $("runs-raw-toggle").addEventListener("change", function () {
       var raw = $("runs-raw-toggle").checked;
       $("runs").hidden = !raw; $("tasks").hidden = raw;

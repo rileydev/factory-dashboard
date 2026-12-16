@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import csv
+import datetime as dt
+import io
 import itertools
 import json
 import os
@@ -13,16 +16,21 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
+from functools import partial
 from http.client import HTTPConnection, HTTPResponse
 from pathlib import Path
 
 import pytest
 
-from factory_dashboard import __version__
+from factory_dashboard import __version__, outcomes_quality
 from factory_dashboard import models as models_module
 from factory_dashboard import pr_reviews as pr_reviews_module
 from factory_dashboard import server as server_module
-from factory_dashboard.fleet_aggregator import MAX_BODY_BYTES, parse_workspace_analytics
+from factory_dashboard.fleet_aggregator import (
+    MAX_BODY_BYTES,
+    _aggregate_outcomes,
+    parse_workspace_analytics,
+)
 from factory_dashboard.log_stream import SSE_KEEPALIVE
 from factory_dashboard.models import (
     SNAPSHOT_SCHEMA_VERSION,
@@ -32,10 +40,12 @@ from factory_dashboard.models import (
     DashboardConfig,
     DrainSnapshot,
     FleetTarget,
+    OutcomesSnapshot,
     ReviewSummary,
     SystemTelemetry,
     TaskAttemptSummary,
     TaskCostRollup,
+    TelemetrySample,
     utc_now,
 )
 from factory_dashboard.pr_reviews import PRReviewsService
@@ -241,6 +251,440 @@ def test_health_head_and_options(httpd: FactoryDashboardServer) -> None:
     assert response.getheader("Allow") == _ALLOW
     assert body == b""
     _assert_security_headers(response)
+
+
+def test_outcomes_collects_live_and_windowed_data(
+    httpd: FactoryDashboardServer, config: DashboardConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = dt.datetime.now(dt.UTC)
+    token = "outcomes-local-secret"
+    monkeypatch.setenv("GH_TOKEN", token)
+    title = '=HYPERLINK("https://example.test") ' + token
+    rows = [
+        {
+            "id": "fd-epic",
+            "issue_type": "epic",
+            "status": "closed",
+            "title": "+Convoy",
+            "created_at": (now - dt.timedelta(days=3)).isoformat(),
+            "closed_at": now.isoformat(),
+            "dependencies": [
+                {
+                    "type": "tracks",
+                    "depends_on_id": "fd-ship",
+                    "created_at": (now - dt.timedelta(days=3)).isoformat(),
+                }
+            ],
+        },
+        {
+            "id": "fd-ship",
+            "issue_type": "task",
+            "status": "closed",
+            "title": title,
+            "labels": ["factory-ready", "invest:feature"],
+            "effort_tier": "S",
+            "created_at": (now - dt.timedelta(days=2)).isoformat(),
+            "started_at": (now - dt.timedelta(days=1, hours=1)).isoformat(),
+            "closed_at": (now - dt.timedelta(days=1)).isoformat(),
+            "close_reason": "Merged via Gas City (https://github.com/rileydev/factory-dashboard/pull/19)",
+        },
+        {
+            "id": "fd-old",
+            "issue_type": "task",
+            "status": "closed",
+            "labels": ["factory-ready"],
+            "closed_at": (now - dt.timedelta(days=31)).isoformat(),
+        },
+        {"id": "fd-open", "issue_type": "bug", "status": "open", "labels": ["factory-ready"]},
+        {
+            "id": "fd-manual",
+            "issue_type": "bug",
+            "status": "closed",
+            "labels": ["ops-manual"],
+            "closed_at": (now - dt.timedelta(hours=2)).isoformat(),
+            "close_reason": "fixed on main",
+        },
+        {"id": "gc-wisp-test", "issue_type": "task", "status": "open", "labels": ["factory-ready"]},
+        {},
+    ]
+    calls = []
+
+    def load(*args: object) -> list[object]:
+        calls.append(args)
+        return rows
+
+    monkeypatch.setattr(server_module, "load_beads_via_bd", load)
+    runs = [
+        {
+            "ts_utc": (now - dt.timedelta(days=1)).isoformat(),
+            "bead_id": "fd-ship",
+            "outcome": "merged",
+            "merge_sha": "deadbeef",
+            "cost_usd": 12.5,
+            "wall_s": 600,
+            "pr_url": "https://github.com/rileydev/factory-dashboard/pull/19",
+            "lane": "quick",
+            "gate_flags": ["GATE_RELAXED", token],
+        },
+        {
+            "ts_utc": (now - dt.timedelta(days=31)).isoformat(),
+            "bead_id": "fd-old",
+            "outcome": "merged",
+            "merge_sha": "old",
+            "cost_usd": 80,
+        },
+    ]
+    (config.state_dir / "drain-runs.jsonl").write_text("\n".join(map(json.dumps, runs)))
+    (config.state_dir / "drain.log").write_text(f"[{now:%Y-%m-%dT%H:%M:%SZ}] drain.pause\n")
+    review = config.state_dir / "reviews" / "fd-ship"
+    review.mkdir(parents=True)
+    (review / "round-1-chair1-astra.md").write_text("- Verdict: REQUEST_CHANGES\n")
+    (review / "round-1-chair2-opus.md").write_text("- Verdict: APPROVE\n")
+    headers = {"Host": _EXTERNAL, "X-Forwarded-Prefix": _PREFIX}
+    url = _PREFIX + "/api/outcomes"
+    response, body = _request(httpd, url, headers=headers)
+    assert response.status == 200
+    _assert_security_headers(response)
+    data = json.loads(body)
+    assert data["schema_version"] == "factory-outcomes.v1"
+    assert data["window_days"] == 30
+    assert "error" not in data and token.encode() not in body
+    assert set(data["scorecard"]) == {
+        "speed",
+        "quality",
+        "autonomy",
+        "economics",
+        "investment",
+        "capacity",
+        "governance",
+    }
+    assert [row["bead_id"] for row in data["outcomes"]] == ["fd-manual", "fd-ship"]
+    assert data["outcomes"][1]["pr_number"] == 19
+    assert data["outcomes"][1]["complexity_tier"] == "S"
+    assert data["outcomes"][1]["c_direct_usd"] == 12.5
+    assert data["scorecard"]["speed"]["bead_lead_p50_s"] == 86400
+    assert data["scorecard"]["autonomy"]["ladder"]["L0"] == 1
+    assert data["scorecard"]["autonomy"]["gate_relaxed"] is True
+    assert data["scorecard"]["autonomy"]["manual_line_share_pct"] == 50
+    assert data["scorecard"]["economics"]["net_shipped_yield_pct"] == 100
+    assert data["scorecard"]["economics"]["hours_saved_band"]["p50"] > 0
+    assert data["scorecard"]["governance"]["chair_disagreement_pct"] == 100
+    assert data["convoys"][0]["say_do_pct"] == 100
+    assert data["queue_aging"][0]["depth"] == 1
+    assert data["utilization_history"][0]["ready_backlog"] == 1
+    assert data["wave_babysitting"]["pauses"] == 1
+
+    for view in ("outcomes", "convoys", "scorecard"):
+        csv_url = url + ".csv?view=" + view
+        response, exported = _request(httpd, csv_url, headers=headers)
+        assert response.status == 200 and token.encode() not in exported
+        _assert_security_headers(response)
+        assert response.getheader("Content-Type") == "text/csv; charset=utf-8"
+        assert response.getheader("Cache-Control") == "no-store"
+        assert f"outcomes-{view}.csv" in response.getheader("Content-Disposition", "")
+        parsed = list(csv.DictReader(io.StringIO(exported.decode())))
+        match view:
+            case "outcomes":
+                assert parsed[1]["title"].startswith("'=HYPERLINK")
+            case "convoys":
+                assert parsed[0]["title"] == "'+Convoy"
+            case "scorecard":
+                assert {"pillar": "speed", "metric": "n", "value": "1"} in parsed
+        head, empty = _request(httpd, csv_url, headers=headers, method="HEAD")
+        assert head.status == 200 and not empty
+        assert int(head.getheader("Content-Length", "0")) == len(exported)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("host_cost", "models_used", "later_models", "used", "idle", "a4_pct", "retired"),
+    [
+        (730.0, ["gpt-6.1-sol", "claude-haiku-5-5"], [], 1.0, 719.0, 0.0, 2),
+        (730.0, ["gpt-6.1-sol"], None, 1.0, 719.0, 0.0, None),
+        (0.0, ["gpt-6.2-sol"], [], 0.0, 0.0, 100.0, 0),
+        (None, None, [], None, None, None, None),
+    ],
+)
+def test_outcomes_uses_shipped_pr_and_windowed_accounting(
+    httpd: FactoryDashboardServer,
+    config: DashboardConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    host_cost: float | None,
+    models_used: list[str] | None,
+    later_models: list[str] | None,
+    used: float | None,
+    idle: float | None,
+    a4_pct: float | None,
+    retired: int | None,
+) -> None:
+    now = dt.datetime.now(dt.UTC)
+    merged_at = now - dt.timedelta(days=2)
+    pr_url = "https://github.com/rileydev/factory-dashboard/pull/1"
+    httpd.app.config = replace(config, host_monthly_cost_usd=host_cost)
+    city = config.state_dir / "city.toml"
+    city.write_text(
+        "".join(
+            f'[providers.{alias}.option_defaults]\nmodel = "{model}"\n'
+            for alias, model in outcomes_quality._A4_MODELS.items()
+        )
+        + '[workspace.env]\nHINDSIGHT_DISABLED = "1"\nHTA_JEV_GATES_ENABLED = "off"\n'
+    )
+    monkeypatch.setattr(
+        server_module,
+        "audit_a4_gc_optimal",
+        partial(outcomes_quality.audit_a4_gc_optimal, city, environ={}),
+    )
+    monkeypatch.setattr(
+        server_module,
+        "load_beads_via_bd",
+        lambda *_: [
+            {
+                "id": "fd-ship",
+                "issue_type": "task",
+                "status": "closed",
+                "labels": ["factory-ready"],
+                "created_at": (merged_at - dt.timedelta(hours=72)).isoformat(),
+                "closed_at": merged_at.isoformat(),
+                "close_reason": f"Merged via Gas City ({pr_url})",
+            },
+            {"id": "fd-open", "issue_type": "bug", "status": "open"},
+        ],
+    )
+    merge = {
+        "ts_utc": merged_at.isoformat(),
+        "bead_id": "fd-ship",
+        "outcome": "merged",
+        "merge_sha": "shipped",
+        "pr_url": pr_url,
+        "wall_s": 3600,
+        "cost_usd": 10,
+    }
+    later = {
+        **merge,
+        "ts_utc": (now - dt.timedelta(days=1)).isoformat(),
+        "merge_sha": "different",
+        "pr_url": pr_url[:-1] + "2",
+        "gate_flags": ["GATE_RELAXED"],
+        "wall_s": 0,
+        "cost_usd": 0,
+    }
+    open_runs = [
+        {
+            "ts_utc": (now + dt.timedelta(days=offset)).isoformat(),
+            "bead_id": "fd-open",
+            "outcome": outcome,
+            "models_used": [],
+        }
+        for offset, outcome in (
+            (-60, "harness_exception"),
+            (-1, "failed"),
+            (1, "harness_exception"),
+        )
+    ]
+    runs = [{**merge, "models_used": models_used}, {**later, "models_used": later_models}]
+    runs.extend(open_runs)
+    (config.state_dir / "drain-runs.jsonl").write_text("\n".join(map(json.dumps, runs)))
+    review_dir = config.state_dir / "reviews" / "fd-open"
+    review_dir.mkdir(parents=True)
+    for round_num, (offset, verdict) in enumerate(
+        [(-60, "REQUEST_CHANGES"), (-1, "APPROVE"), (1, "REQUEST_CHANGES")], start=1
+    ):
+        ts = (now + dt.timedelta(days=offset)).isoformat()
+        (review_dir / f"round-{round_num}-chair1.md").write_text(
+            f"- Timestamp: {ts}\n- Verdict: {verdict}\n"
+        )
+        (review_dir / f"round-{round_num}-chair2.md").write_text(
+            f"# R_lean fd-open r{round_num} chair2 ({ts}) APPROVE\n"
+        )
+    response, body = _request(httpd, "/api/outcomes")
+    data = json.loads(body)
+    assert response.status == 200 and "error" not in data
+    [shipped] = data["outcomes"]
+    assert (
+        shipped["pr_url"],
+        shipped["pr_number"],
+        shipped["merge_sha"],
+        shipped["merged_ts"],
+    ) == (
+        pr_url,
+        1,
+        "shipped",
+        merged_at.isoformat(),
+    )
+    assert shipped["gate_flags"] == []
+    assert data["scorecard"]["autonomy"]["gate_relaxed"] is False
+    assert data["scorecard"]["speed"]["bead_lead_p50_s"] == 72 * 3600
+    assert data["scorecard"]["speed"]["flow_efficiency_pct"] == pytest.approx(100 / 72)
+    assert data["flow_efficiency"] == {"processing_s": 3600, "delivery_s": 72 * 3600}
+    assert data["chairs"]["drain_run_count"] == 3
+    governance = data["scorecard"]["governance"]
+    assert governance["harness_exception_pct"] == 0
+    assert (governance["a4_config_pct"], governance["retired_model_calls"]) == (a4_pct, retired)
+    assert (governance["chair_disagreement_pct"], governance["chair_skew"]) == (0, None)
+    assert data["chairs"]["paired_rounds"] == 1
+    economics = data["economics"]
+    assert (economics["c_infra_used_usd"], economics["c_infra_idle_tax_usd"]) == (used, idle)
+    assert economics["c_direct_usd"] == 10 + (used or 0)
+    assert data["scorecard"]["economics"]["c_direct_per_outcome_usd"] == economics["c_direct_usd"]
+    assert (shipped["c_direct_usd"], shipped["c_llm_usd"]) == (economics["c_direct_usd"], 10)
+    response, exported = _request(httpd, "/api/outcomes.csv?view=outcomes")
+    assert response.status == 200
+    [csv_row] = list(csv.DictReader(io.StringIO(exported.decode())))
+    assert (float(csv_row["c_direct_usd"]), float(csv_row["c_llm_usd"])) == (
+        economics["c_direct_usd"],
+        10,
+    )
+
+
+@pytest.mark.parametrize("path", ["/api/outcomes", "/api/outcomes.csv"])
+def test_outcomes_read_only_and_host_guard(httpd: FactoryDashboardServer, path: str) -> None:
+    response, body = _request(httpd, path, method="OPTIONS")
+    assert (response.status, response.getheader("Allow"), body) == (204, _ALLOW, b"")
+    response, _ = _request(httpd, path, method="PATCH")
+    assert (response.status, response.getheader("Allow")) == (405, _ALLOW)
+    _assert_security_headers(response)
+    response, _ = _request(httpd, path, headers={"Host": "outside.example.test"})
+    assert response.status == 421
+    _assert_security_headers(response)
+
+
+@pytest.mark.parametrize("query", ["view=unknown", "view=", "view=outcomes&view=convoys"])
+def test_outcomes_csv_rejects_invalid_view(httpd: FactoryDashboardServer, query: str) -> None:
+    response, body = _request(httpd, f"/api/outcomes.csv?{query}")
+    assert response.status == 400 and json.loads(body)["type"] == "invalid_view"
+    _assert_security_headers(response)
+
+
+def test_outcomes_scrubs_collector_failures(
+    httpd: FactoryDashboardServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(*args: object) -> None:
+        raise RuntimeError("raw-error-with-private-token")
+
+    monkeypatch.setattr(httpd.app, "_build_outcomes", fail)
+    response, body = _request(httpd, "/api/outcomes")
+    assert response.status == 200
+    assert b"raw-error" not in body
+    assert json.loads(body)["error"] == "Outcomes collection failed"
+
+
+@pytest.mark.parametrize("returncode", [0, 1])
+def test_outcomes_distinguishes_empty_beads_from_failed_read(
+    httpd: FactoryDashboardServer, monkeypatch: pytest.MonkeyPatch, returncode: int
+) -> None:
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_: subprocess.CompletedProcess(cmd, returncode, "[]", "private-stderr"),
+    )
+    response, body = _request(httpd, "/api/outcomes")
+    assert response.status == 200
+    assert b"private-stderr" not in body
+    data = json.loads(body)
+    response, csv_body = _request(httpd, "/api/outcomes.csv?view=scorecard")
+    if returncode:
+        assert data["error"] == "Beads collection failed"
+        assert "economics" not in data
+        assert data["queue_aging"] == []
+        assert data["scorecard"]["capacity"]["binding_constraint"] == ""
+        _assert_problem(response, csv_body, 503, "outcomes_unavailable")
+    else:
+        assert "error" not in data
+        assert data["economics"]["shipped_outcomes"] == 0
+        assert data["queue_aging"][0]["depth"] == 0
+        assert data["utilization_history"][0]["ready_backlog"] == 0
+        assert response.status == 200
+
+
+def test_outcomes_window_uses_analytics_completion_time(
+    httpd: FactoryDashboardServer, config: DashboardConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = dt.datetime.now(dt.UTC)
+    recent = (now - dt.timedelta(days=1)).isoformat()
+    old = (now - dt.timedelta(days=31)).isoformat()
+    issues = [
+        {"id": bead, "status": "closed", "issue_type": "task", "labels": ["factory-ready"]}
+        for bead in ("fd-recent", "fd-legacy", "fd-old")
+    ]
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_: subprocess.CompletedProcess(cmd, 0, json.dumps(issues), ""),
+    )
+    runs = [
+        {
+            "bead_id": bead,
+            "outcome": "merged",
+            "merge_sha": bead,
+            "ts_utc": ts,
+            "end_ts": end,
+            "cost_usd": cost,
+        }
+        for bead, ts, end, cost in (
+            ("fd-recent", old, recent, 12),
+            ("fd-legacy", recent, "invalid", 4),
+            ("fd-old", recent, old, 80),
+        )
+    ]
+    (config.state_dir / "drain-runs.jsonl").write_text("\n".join(map(json.dumps, runs)))
+    response, body = _request(httpd, "/api/outcomes")
+    assert response.status == 200
+    data = json.loads(body)
+    assert data["economics"]["c_direct_usd"] == 16
+    assert {
+        row["bead_id"]: (row["c_direct_usd"], row["merged_ts"]) for row in data["outcomes"]
+    } == {"fd-legacy": (4, recent), "fd-recent": (12, recent)}
+
+
+def test_outcomes_utilization_preserves_uneven_intervals_in_fleet(
+    httpd: FactoryDashboardServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = dt.datetime.now(dt.UTC)
+    history = tuple(
+        TelemetrySample(
+            (now - dt.timedelta(seconds=age)).isoformat(),
+            workers_busy=busy,
+            workers_idle=1 - busy,
+            workers_throttled=0,
+            ready_backlog=1,
+        )
+        for age, busy in ((100, 0), (10, 1), (0, 1))
+    )
+    monkeypatch.setattr(server_module, "load_beads_via_bd", lambda *_: [])
+    monkeypatch.setattr(
+        httpd.app.telemetry_service,
+        "get_system_telemetry",
+        lambda: SystemTelemetry(history=history),
+    )
+    response, body = _request(httpd, "/api/outcomes")
+    assert response.status == 200
+    data = json.loads(body)
+    fleet = _aggregate_outcomes([("alpha", "available", data)])
+    for snapshot in (data, fleet):
+        capacity = snapshot["scorecard"]["capacity"]
+        assert (capacity["busy_util_pct"], capacity["starvation_pct"]) == (10, 90)
+
+
+def test_outcomes_json_bounds_the_fleet_payload_without_limiting_workspace_csv(
+    httpd: FactoryDashboardServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows = [
+        {"outcome_id": str(n), "title": "a" * 100_000, "merged_ts": f"{n:02}", "created_ts": ""}
+        for n in range(24)
+    ]
+    payload = OutcomesSnapshot().to_dict()
+    payload["outcomes"] = rows
+    monkeypatch.setattr(httpd.app, "get_outcomes", lambda: payload)
+    response, body = _request(httpd, "/api/outcomes")
+    assert response.status == 200 and len(body) <= MAX_BODY_BYTES
+    data = json.loads(body)
+    assert data["details_truncated"] is True
+    assert data["outcomes"][0]["outcome_id"] == "23"
+    assert len(data["outcomes"]) < len(rows)
+    response, csv_body = _request(httpd, "/api/outcomes.csv")
+    assert response.status == 200
+    csv_rows = list(csv.DictReader(io.StringIO(csv_body.decode())))
+    assert len(csv_rows) == len(rows)
 
 
 def test_snapshot_assembles_all_sections(

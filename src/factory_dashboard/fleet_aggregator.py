@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import datetime as dt
 import http.client
 import json
 import math
@@ -12,16 +13,18 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections import deque
+from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import suppress
 from typing import Any
 from urllib.parse import urlsplit
 
+from factory_dashboard.analytics import _parse_ts, scrub_text
 from factory_dashboard.models import (
     FLEET_SCHEMA_VERSION,
     MAX_SNAPSHOT_BYTES,
+    OUTCOMES_SCHEMA_VERSION,
     EpicCostRollup,
     FleetAggregateMetrics,
     FleetAnalyticsSnapshot,
@@ -32,12 +35,15 @@ from factory_dashboard.models import (
     FleetWorkerPreview,
     FleetWorkspaceSummary,
     HostTelemetrySnapshot,
+    OutcomesSnapshot,
     ProjectCostRollup,
     TaskAttemptSummary,
     TaskCostRollup,
     TimeBucketMetrics,
     utc_now,
 )
+from factory_dashboard.outcomes_flow import _stage
+from factory_dashboard.server import scrub_outcomes
 from factory_dashboard.telemetry import scrub_secret
 
 MEMORY_PRESSURE_RAM_PCT = 80.0
@@ -104,6 +110,348 @@ def _num(value: Any) -> float | None:
     except OverflowError:
         return None
     return number if math.isfinite(number) else None
+
+
+def _weighted(values: Sequence[tuple[float, float]]) -> float | None:
+    if len(values) == 1:
+        return values[0][0]
+    scale = max((weight for _, weight in values), default=0.0)
+    shares = [(value, weight / scale) for value, weight in values if weight > 0 and scale > 0]
+    total = sum(weight for _, weight in shares)
+    return sum(value * (weight / total) for value, weight in shares) if total else None
+
+
+def _sum_numbers(
+    rows: Sequence[dict[str, Any]], key: str, *, require_complete: bool = False
+) -> float | None:
+    observed = [value for row in rows if (value := _num(row.get(key))) is not None]
+    if require_complete and len(observed) != len(rows):
+        return None
+    result = sum(observed)
+    return result if observed and math.isfinite(result) else None
+
+
+def _aggregate_outcomes(parts: list[tuple[str, str, dict[str, Any]]]) -> dict[str, Any]:
+    result = OutcomesSnapshot(generated_utc=utc_now()).to_dict()
+    workspaces = []
+    sources = []
+    for slug, status, source in sorted(parts, key=lambda part: part[0]):
+        workspaces.append(
+            {
+                "slug": slug,
+                "status": status,
+                "scorecard": _dict(source.get("scorecard")),
+                "config_compliance": _dict(source.get("config_compliance")),
+            }
+        )
+        if status != "available":
+            continue
+        sources.append(source)
+        for key in ("outcomes", "convoys", "insights", "interventions"):
+            result[key].extend(
+                {**row, "workspace_slug": slug}
+                for row in _list(source.get(key))
+                if isinstance(row, dict)
+            )
+    result["workspaces"] = workspaces
+    if not sources:
+        return result
+
+    windows = {_int(source.get("window_days"), 30) for source in sources}
+    # A fleet scorecard cannot combine counts across incompatible windows.
+    if len(windows) != 1:
+        result["error"] = "Workspaces reported different outcomes windows"
+        return result
+    result["window_days"] = windows.pop()
+    result["details_truncated"] = any(source.get("details_truncated") is True for source in sources)
+    scorecards = [(_dict(s.get("scorecard")), _dict(s.get("metric_weights"))) for s in sources]
+    economics = [_dict(source.get("economics")) for source in sources]
+    for pillar, group in result["scorecard"].items():
+        for metric, default in group.items():
+            values = [(_dict(s.get(pillar)).get(metric), w) for s, w in scorecards]
+            weights = [(_num(value), _num(w.get(f"{pillar}.{metric}")) or 0) for value, w in values]
+            if isinstance(default, bool):
+                group[metric] = any(value is True for value, _ in values)
+            elif isinstance(default, int) or metric in (
+                "secret_leaks",
+                "retired_model_calls",
+                "dora_releases_30d",
+            ):
+                counts = [_int(v) for v, _ in values if _num(v) is not None]
+                if counts and (metric != "retired_model_calls" or len(counts) == len(values)):
+                    group[metric] = sum(counts)
+            elif metric == "gh_hosted_minutes":
+                group[metric] = _sum_numbers([{"minutes": v} for v, _ in values], "minutes")
+            elif default is None:
+                group[metric] = _weighted([(v, weight) for v, weight in weights if v is not None])
+    flow_totals = [_dict(source.get("flow_efficiency")) for source in sources]
+    if all(
+        _num(totals.get("processing_s")) is not None and _num(totals.get("delivery_s")) is not None
+        for totals in flow_totals
+    ):
+        processing_s = _sum_numbers(flow_totals, "processing_s")
+        delivery_s = _sum_numbers(flow_totals, "delivery_s")
+        result["flow_efficiency"] = {"processing_s": processing_s, "delivery_s": delivery_s}
+        result["scorecard"]["speed"]["flow_efficiency_pct"] = (
+            100 * (processing_s / delivery_s)
+            if processing_s is not None and delivery_s is not None and delivery_s > 0
+            else None
+        )
+    elif len(sources) > 1:
+        result["scorecard"]["speed"]["flow_efficiency_pct"] = None
+
+    policies = []
+    for card, _ in scorecards:
+        governance = _dict(card.get("governance"))
+        config = _num(governance.get("a4_config_pct"))
+        calls = _num(governance.get("retired_model_calls"))
+        if (config is not None and config < 100) or (calls is not None and calls > 0):
+            policies.append(False)
+        elif config == 100 and calls == 0:
+            policies.append(True)
+        else:
+            policies.append(None)
+    result["scorecard"]["governance"]["a4_config_pct"] = (
+        0.0 if False in policies else 100.0 if all(policies) else None
+    )
+
+    capacity = result["scorecard"]["capacity"]
+    rank = ("HUMAN_BANDWIDTH_BOUND", "CAPACITY_BOUND", "MEM_BOUND", "CI_MERGIFY_BOUND", "HEALTHY")
+    constraints = {_str(_dict(s.get("capacity")).get("binding_constraint")) for s, _ in scorecards}
+    capacity["binding_constraint"] = next((key for key in rank if key in constraints), "")
+    convoys = result["convoys"]
+    planned = sum(max(0, _int(c.get("planned_original"))) for c in convoys)
+    if planned and not result["details_truncated"]:
+        capacity["convoy_say_do_pct"] = (
+            100 * sum(_int(c.get("shipped_original")) for c in convoys) / planned
+        )
+        capacity["scope_creep_pct"] = (
+            100 * sum(_int(c.get("added_creep")) for c in convoys) / planned
+        )
+
+    stages: dict[str, list[float]] = defaultdict(list)
+    timings: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for source in sources:
+        for row in _list(source.get("stage_funnel")):
+            stage = _dict(row)
+            if name := _str(stage.get("stage_name")):
+                timings[name].append(stage)
+    for row in result["outcomes"]:
+        for value in _list(row.get("stage_timings")):
+            stage = _dict(value)
+            duration = _num(stage.get("duration_s"))
+            if (name := _str(stage.get("stage_name"))) and duration is not None and duration >= 0:
+                stages[name].append(duration)
+    stages["convoy_lead_time"] = [
+        v for c in convoys if (v := _num(c.get("lead_time_s"))) is not None
+    ]
+    for name, rows in timings.items():
+        n = sum(max(0, _int(row.get("n"))) for row in rows)
+        if len(rows) == 1:
+            stage = rows[0]
+        elif len(stages[name]) == n and all(row.get("source") == "coarse" for row in rows):
+            stage = _stage(name, stages[name]).to_dict()
+        else:
+            stage = {"stage_name": name, "n": n}
+        result["stage_funnel"].append(stage)
+        if name == "bead_lead_time":
+            for p in ("p50", "p90", "p95"):
+                result["scorecard"]["speed"][f"bead_lead_{p}_s"] = _num(stage.get(p + "_s"))
+
+    autonomy = result["scorecard"]["autonomy"]
+    for level in ("L0", "L1", "L2", "L3", "L4"):
+        autonomy["ladder"][level] = sum(
+            _int(_dict(_dict(card.get("autonomy")).get("ladder")).get(level))
+            for card, _ in scorecards
+        )
+    by_queue: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for source in sources:
+        for value in _list(source.get("queue_aging")):
+            row = _dict(value)
+            if name := _str(row.get("queue")):
+                by_queue[name].append(row)
+    for name, rows in by_queue.items():
+        result["queue_aging"].append(
+            {
+                "queue": name,
+                "depth": sum(_int(row.get("depth")) for row in rows),
+                "oldest_age_s": max(
+                    (age for row in rows if (age := _num(row.get("oldest_age_s"))) is not None),
+                    default=None,
+                ),
+                "p90_age_s": _num(rows[0].get("p90_age_s")) if len(rows) == 1 else None,
+                "pr_urls": list(
+                    dict.fromkeys(
+                        url
+                        for row in rows
+                        for url in _list(row.get("pr_urls"))
+                        if isinstance(url, str)
+                    )
+                )[:30],
+            }
+        )
+    for key in result["wave_babysitting"]:
+        result["wave_babysitting"][key] = sum(
+            _int(_dict(s.get("wave_babysitting")).get(key)) for s in sources
+        )
+    configs = [_dict(source.get("config_compliance")) for source in sources]
+    for key in result["config_compliance"]:
+        values = [config.get(key) for config in configs]
+        result["config_compliance"][key] = (
+            False if False in values else True if all(value is True for value in values) else None
+        )
+
+    _aggregate_outcomes_economics(result, economics, scorecards)
+    _aggregate_outcomes_health(result, sources)
+    return result
+
+
+def _aggregate_outcomes_economics(
+    result: dict[str, Any], sources: list[dict[str, Any]], scorecards: list[tuple[dict, dict]]
+) -> None:
+    spend = [_dict(row.get("spend_yield")) for row in sources]
+    yield_keys = (
+        "y_first_pass_usd",
+        "y_rework_usd",
+        "y_zerodiff_usd",
+        "y_harness_usd",
+        "y_abandoned_usd",
+    )
+    dollars = {key: _sum_numbers(spend, key) for key in yield_keys}
+    first = dollars["y_first_pass_usd"]
+    rework = dollars["y_rework_usd"]
+    score = result["scorecard"]["economics"]
+    if first and rework is not None:
+        score["rework_multiplier"] = (first + rework) / first
+    bands = [_dict(_dict(card.get("economics")).get("hours_saved_band")) for card, _ in scorecards]
+    score["hours_saved_band"] = {
+        key: total
+        for key in ("p20", "p50", "p80")
+        if (total := _sum_numbers(bands, key)) is not None
+    }
+
+    buckets = {
+        "feature": "features",
+        "bug": "bugs",
+        "debt": "debt",
+        "ktlo": "ktlo",
+        "unclassified": "unclassified",
+    }
+    mix = {}
+    for cohort in ("combined", "agent", "human"):
+        measures = [
+            (
+                _dict(_dict(row.get("investment")).get(cohort + "_pct")),
+                _num(row.get(cohort + "_mix_n")) or 0,
+            )
+            for row in sources
+        ]
+        mix[cohort + "_pct"] = {
+            key: _weighted(
+                [(v, weight) for pcts, weight in measures if (v := _num(pcts.get(key))) is not None]
+            )
+            for key in buckets
+        }
+    for key, metric in buckets.items():
+        if mix["combined_pct"][key] is not None:
+            result["scorecard"]["investment"][metric + "_pct"] = mix["combined_pct"][key]
+    result["economics"] = {
+        **{
+            key: _sum_numbers(sources, key)
+            for key in (
+                "c_direct_usd",
+                "c_llm_usd",
+                "c_ci_usd",
+                "c_infra_used_usd",
+                "c_infra_idle_tax_usd",
+                "h_proxy_min",
+                "savings_sample_size",
+            )
+        },
+        "spend_yield": dollars,
+        "investment": mix,
+    }
+    economy = result["economics"]
+    cash = _sum_numbers(sources, "c_direct_usd", require_complete=True)
+    shipments = _sum_numbers(sources, "shipped_outcomes", require_complete=True)
+    convoys = _sum_numbers(sources, "shipped_convoys", require_complete=True)
+    estimates = [_dict(row.get("c_total_estimate")) for row in sources]
+    total_est = _sum_numbers(estimates, "base_usd", require_complete=True)
+    economy.update(
+        shipped_outcomes=_sum_numbers(sources, "shipped_outcomes"),
+        shipped_convoys=_sum_numbers(sources, "shipped_convoys"),
+    )
+    score["c_direct_per_outcome_usd"] = cash / shipments if cash is not None and shipments else None
+    score["c_direct_per_convoy_usd"] = cash / convoys if cash is not None and convoys else None
+    score["c_total_est_per_outcome_usd"] = (
+        total_est / shipments if cash is not None and total_est is not None and shipments else None
+    )
+
+
+def _aggregate_outcomes_health(result: dict[str, Any], sources: list[dict[str, Any]]) -> None:
+    rejections: Counter[str] = Counter()
+    for source in sources:
+        for chair, count in _dict(
+            _dict(source.get("chairs")).get("directional_rejections")
+        ).items():
+            rejections[chair] += max(0, _int(count))
+    if rejections.total():
+        result["scorecard"]["governance"]["chair_skew"] = (
+            max(rejections.values()) / rejections.total()
+        )
+    # Keep guardrails visible if a breach in one workspace is masked by the fleet aggregate.
+    result["chairs"] = {"directional_rejections": dict(rejections)}
+    visual = [_dict(s.get("visual")) for s in sources if _int(_dict(s.get("visual")).get("rounds"))]
+    result["visual"] = {
+        "rounds": _sum_numbers(visual, "rounds"),
+        "axe_blocking_count": _sum_numbers(visual, "axe_blocking_count"),
+        # Round totals need not match the count of deterministic checks.
+        "deterministic_pass_pct": visual[0].get("deterministic_pass_pct")
+        if len(visual) == 1
+        else None,
+    }
+
+    history: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for source in sources:
+        bins: dict[int, dict[str, Any]] = {}
+        for sample in _list(source.get("utilization_history")):
+            row = _dict(sample)
+            if ts := _parse_ts(_str(row.get("ts_utc"))):
+                bins[int(ts.timestamp()) // 10] = row
+        for bucket, row in bins.items():
+            history[bucket].append(row)
+    result["utilization_history"] = [
+        {
+            "ts_utc": dt.datetime.fromtimestamp(bucket * 10, dt.UTC).isoformat(),
+            "ready_backlog": _sum_numbers(rows, "ready_backlog"),
+            **{
+                key: _weighted(
+                    [
+                        (v, _num(row.get("slots")) or 0)
+                        for row in rows
+                        if (v := _num(row.get(key))) is not None
+                    ]
+                )
+                for key in ("busy_util_pct", "starvation_pct")
+            },
+        }
+        for bucket, rows in sorted(history.items())[-360:]
+    ]
+    totals = [_dict(source.get("utilization_slot_seconds")) for source in sources]
+    capacity = result["scorecard"]["capacity"]
+    for metric, numerator, denominator in (
+        ("busy_util_pct", "busy", "busy_observed"),
+        ("starvation_pct", "starved", "starvation_observed"),
+    ):
+        used = _sum_numbers(totals, numerator, require_complete=True)
+        observed = _sum_numbers(totals, denominator, require_complete=True)
+        if used is not None and observed is not None:
+            capacity[metric] = (
+                100 * (used / observed) if 0 <= used <= observed and observed > 0 else None
+            )
+        elif len(sources) > 1:
+            # Older workspaces may only report the percentage, without its denominator.
+            capacity[metric] = None
 
 
 def _derive_status(drain: dict[str, Any]) -> str:
@@ -741,7 +1089,7 @@ class FleetAggregator:
         self._timeout = request_timeout_s
         self._max_workers = max(1, max_workers)
         self._pool = ThreadPoolExecutor(max_workers=self._max_workers)
-        self._polls: dict[str, Future[_PollResult]] = {}
+        self._polls: dict[tuple[str, str], Future[Any]] = {}
         self._pool_lock = threading.Lock()
         self._opener = (
             opener or urllib.request.build_opener(_DeadlineHandler(), _NoRedirectHandler()).open
@@ -750,6 +1098,8 @@ class FleetAggregator:
         self._lock = threading.Lock()
         self._cached: FleetOverviewSnapshot | None = None
         self._cached_at = 0.0
+        self._outcomes_lock = threading.Lock()
+        self._cached_outcomes: tuple[float, dict[str, Any]] | None = None
 
     def _scrub(self, text: str, token: str) -> str:
         secrets = dict.fromkeys(
@@ -842,35 +1192,42 @@ class FleetAggregator:
         summary, alerts, _analytics = self._poll_targets((target,), token)[0]
         return summary, alerts
 
+    def _read_workspace(
+        self, target: FleetTarget, token: str, deadline: _RequestDeadline, path: str
+    ) -> dict[str, Any]:
+        url = target.api_base_url.rstrip("/") + path
+        req = _SnapshotRequest(url, deadline)
+        if token and self._coder_url and _origin(url) == _origin(self._coder_url):
+            req.add_unredirected_header("Coder-Session-Token", token)
+        if time.monotonic() >= deadline.expires_at:
+            raise TimeoutError(_DEADLINE_MESSAGE)
+        with self._opener(req, timeout=self._timeout) as resp:
+            status = getattr(resp, "status", None) or resp.getcode()
+            if status != 200:
+                raise ValueError(f"HTTP {status}")
+            body = bytearray()
+            # Check the deadline between reads of the data already available.
+            read_chunk = getattr(resp, "read1", resp.read)
+            while len(body) <= MAX_BODY_BYTES and time.monotonic() < deadline.expires_at:
+                chunk = read_chunk(min(64 * 1024, MAX_BODY_BYTES + 1 - len(body)))
+                if not chunk:
+                    break
+                body.extend(chunk)
+        if time.monotonic() >= deadline.expires_at:
+            raise TimeoutError(_DEADLINE_MESSAGE)
+        if len(body) > MAX_BODY_BYTES:
+            raise ValueError("response body exceeds 2 MiB")
+        payload = json.loads(body.decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("response is not a JSON object")
+
+        return payload
+
     def _fetch_target(
         self, target: FleetTarget, token: str, deadline: _RequestDeadline
     ) -> _PollResult:
         try:
-            url = target.api_base_url.rstrip("/") + "/api/snapshot"
-            req = _SnapshotRequest(url, deadline)
-            if token and self._coder_url and _origin(url) == _origin(self._coder_url):
-                req.add_unredirected_header("Coder-Session-Token", token)
-            if time.monotonic() >= deadline.expires_at:
-                raise TimeoutError(_DEADLINE_MESSAGE)
-            with self._opener(req, timeout=self._timeout) as resp:
-                status = getattr(resp, "status", None) or resp.getcode()
-                if status != 200:
-                    raise ValueError(f"HTTP {status}")
-                body = bytearray()
-                # Check the deadline between reads of the data already available.
-                read_chunk = getattr(resp, "read1", resp.read)
-                while len(body) <= MAX_BODY_BYTES and time.monotonic() < deadline.expires_at:
-                    chunk = read_chunk(min(64 * 1024, MAX_BODY_BYTES + 1 - len(body)))
-                    if not chunk:
-                        break
-                    body.extend(chunk)
-            if time.monotonic() >= deadline.expires_at:
-                raise TimeoutError(_DEADLINE_MESSAGE)
-            if len(body) > MAX_BODY_BYTES:
-                raise ValueError("response body exceeds 2 MiB")
-            payload = json.loads(body.decode("utf-8"))
-            if not isinstance(payload, dict):
-                raise ValueError("snapshot is not a JSON object")
+            payload = self._read_workspace(target, token, deadline, "/api/snapshot")
 
             def scrub(text: str) -> str:
                 return self._scrub(text, token)
@@ -901,34 +1258,48 @@ class FleetAggregator:
         )
 
     def _poll_targets(self, targets: Sequence[FleetTarget], token: str) -> list[_PollResult]:
-        results: list[_PollResult] = []
+        return self._schedule_polls(
+            targets,
+            token,
+            "snapshot",
+            self._fetch_target,
+            lambda target, status, error: self._inactive_result(target, status, token, error=error),
+        )
+
+    def _schedule_polls[T](
+        self,
+        targets: Sequence[FleetTarget],
+        token: str,
+        resource: str,
+        fetch: Callable[[FleetTarget, str, _RequestDeadline], T],
+        inactive: Callable[[FleetTarget, str, str], T],
+    ) -> list[T]:
+        results: list[T] = []
         pending: deque[FleetTarget] = deque()
         for target in targets:
             if target.status == "running":
                 pending.append(target)
             else:
-                results.append(self._inactive_result(target, "stopped", token))
+                results.append(inactive(target, "stopped", ""))
 
-        active: dict[Future[_PollResult], tuple[FleetTarget, _RequestDeadline]] = {}
+        active: dict[Future[T], tuple[FleetTarget, _RequestDeadline]] = {}
         while pending or active:
             with self._pool_lock:
                 self._polls = {slug: f for slug, f in self._polls.items() if not f.done()}
                 # A fetch holds its slot and slug until it exits, even after timeout.
                 while pending:
                     target = pending[0]
-                    if target.slug in self._polls:
+                    key = (resource, target.slug)
+                    if key in self._polls:
                         results.append(
-                            self._inactive_result(
-                                target,
-                                "unavailable",
-                                token,
-                                error="previous snapshot poll is still active",
+                            inactive(
+                                target, "unavailable", f"previous {resource} poll is still active"
                             )
                         )
                     elif len(self._polls) < self._max_workers:
                         deadline = _RequestDeadline(self._timeout)
-                        future = self._pool.submit(self._fetch_target, target, token, deadline)
-                        self._polls[target.slug] = future
+                        future = self._pool.submit(fetch, target, token, deadline)
+                        self._polls[key] = future
                         active[future] = (target, deadline)
                     else:
                         break
@@ -956,25 +1327,21 @@ class FleetAggregator:
                         results.append(future.result())
                     except Exception as exc:  # noqa: BLE001 - isolate the failed worker
                         error = f"{type(exc).__name__}: {exc}"
-                        results.append(
-                            self._inactive_result(target, "unavailable", token, error=error)
-                        )
+                        results.append(inactive(target, "unavailable", error))
                 elif now >= deadline.expires_at:
                     deadline.cancel()
-                    results.append(self._timeout_result(target, token))
+                    results.append(
+                        inactive(target, "unavailable", f"TimeoutError: {_DEADLINE_MESSAGE}")
+                    )
                 else:
                     continue
                 del active[future]
 
         for target in pending:
-            results.append(
-                self._inactive_result(
-                    target, "unavailable", token, error="snapshot poll workers are busy"
-                )
-            )
+            results.append(inactive(target, "unavailable", f"{resource} poll workers are busy"))
         return results
 
-    def _build(self) -> FleetOverviewSnapshot:
+    def _token(self) -> str:
         token = ""
         if self._token_provider is not None:
             try:
@@ -983,6 +1350,10 @@ class FleetAggregator:
                 token = ""
             if not isinstance(token, str):
                 token = ""
+        return token
+
+    def _build(self) -> FleetOverviewSnapshot:
+        token = self._token()
         try:
             targets, source, error = self._targets_provider()
             results = self._poll_targets(targets, token)
@@ -1008,6 +1379,55 @@ class FleetAggregator:
                 discovery_source=self._scrub("none", token),
                 discovery_error=self._scrub(f"{type(exc).__name__}: {exc}", token)[:300],
             )
+
+    def _fetch_outcomes(
+        self, target: FleetTarget, token: str, deadline: _RequestDeadline
+    ) -> tuple[str, str, dict[str, Any]]:
+        slug = self._scrub(target.slug, token)
+        try:
+            data = self._read_workspace(target, token, deadline, "/api/outcomes")
+            if data.get("schema_version") != OUTCOMES_SCHEMA_VERSION:
+                return slug, "unsupported", {}
+            if data.get("error") or not isinstance(data.get("scorecard"), dict):
+                return slug, "unavailable", {}
+            return (
+                slug,
+                "available",
+                scrub_outcomes(data, scrub=lambda value: scrub_text(self._scrub(value, token))),
+            )
+        except urllib.error.HTTPError as exc:
+            with suppress(OSError):
+                exc.close()
+            return slug, "unsupported" if exc.code in (404, 501) else "unavailable", {}
+        except Exception:
+            return slug, "unavailable", {}
+        finally:
+            deadline.close()
+
+    def get_outcomes(self) -> dict[str, Any]:
+        """Poll Outcomes on demand, independently of the overview and its SSE cache."""
+        with self._outcomes_lock:
+            now = time.monotonic()
+            if self._cached_outcomes and now - self._cached_outcomes[0] < self._ttl:
+                return self._cached_outcomes[1]
+            token = self._token()
+            try:
+                targets, _, discovery_error = self._targets_provider()
+                parts = self._schedule_polls(
+                    targets,
+                    token,
+                    "outcomes",
+                    self._fetch_outcomes,
+                    lambda target, status, error: (self._scrub(target.slug, token), status, {}),
+                )
+                data = _aggregate_outcomes(parts)
+                if discovery_error:
+                    data["discovery_error"] = "Workspace discovery is incomplete"
+            except Exception:
+                data = _aggregate_outcomes([])
+                data["error"] = "Fleet outcomes collection failed"
+            self._cached_outcomes = (time.monotonic(), data)
+            return data
 
     def get_overview(self, *, force_refresh: bool = False) -> FleetOverviewSnapshot:
         with self._lock:
