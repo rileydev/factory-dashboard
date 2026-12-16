@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "verdict": "PASS",
+  "deterministic_ok": true,
+  "vlm_verdict": "PASS",
+  "model": "gpt-6.2-astra",
+  "bead_id": "fd-visual-check",
+  "ts_utc": "2026-12-16T04:12:22Z",
+  "totals": {
+    "captures": 2,
+    "console_errors": 0,
+    "page_errors": 0,
+    "axe_blocking": 0,
+    "axe_warnings": 0
+  },
+  "captures": [
+    {
+      "index": 1,
+      "route": "/",
+      "viewport": "1440x900",
+      "label": "Desktop",
+      "file": "desktop.png",
+      "sha256": "1c4d72ef8010b0caaef7daba0068f4ab5269b33e1ffea14b700d3458b9cb0962",
+      "size_bytes": 195377,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    },
+    {
+      "index": 2,
+      "route": "/",
+      "viewport": "390x844",
+      "label": "Mobile",
+      "file": "mobile.png",
+      "sha256": "e88fb0108d0eabe5c457b2b6fbea3da915f6a8bee23b44d9514f871a027946f2",
+      "size_bytes": 236770,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    }
+  ],
+  "defects": [],
+  "summary": "Desktop tables fit without clipped columns, and mobile tables reflow into labeled cards with all values and review buttons visible. The log controls and text wrap within the mobile panel without overlap.",
+  "summary_md": "### Visual Judge Verdict: **PASS**\n- **Deterministic:** `PASS` | **VLM (`gpt-6.2-astra`):** `PASS` | **Captures:** `2` (console: `0`, page: `0`, axe-blocking: `0`, axe-warnings: `0`)\n- **Summary:** Desktop tables fit without clipped columns, and mobile tables reflow into labeled cards with all values and review buttons visible. The log controls and text wrap within the mobile panel without overlap."
+}
