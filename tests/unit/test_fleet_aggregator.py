@@ -29,6 +29,7 @@ from factory_dashboard.models import (
     FleetTarget,
     FleetWorkspaceSummary,
 )
+from factory_dashboard.telemetry import REDACTED
 
 CODER = "https://coder.example.com"
 TOKEN = "coder-token-SENTINEL"
@@ -683,3 +684,308 @@ def test_clock_failure_returns_overview() -> None:
     a = FleetAggregator(lambda: ((), "none", ""), clock=clock)
     assert a.get_overview().aggregates.total_factories == 0
     assert a.get_overview().aggregates.total_factories == 0
+
+
+# --- V03-3: disk, previews, analytics, host ---
+def _analytics_payload(**kw: Any) -> dict[str, Any]:
+    d: dict[str, Any] = {
+        "available": True,
+        "total_raw_cost_usd": 3.0,
+        "total_attributed_cost_usd": 2.0,
+        "total_wall_s": 100.0,
+        "generated_utc": "2026-12-16T00:00:00Z",
+        "tasks": [
+            {
+                "bead_id": "b1",
+                "title": "T1",
+                "merged": True,
+                "attributed_cost_usd": 2.0,
+                "runs": [{"ts_utc": "t", "outcome": "merged", "wall_s": 5, "pr_url": "u"}, 3],
+            },
+            {"bead_id": "b2", "merged": False},
+            "junk",
+        ],
+        "epics": [{"epic_id": "e1", "title": "E", "attributed_cost_usd": 2.0}, 1],
+        "hourly": [{"bucket": "h1", "runs": 1, "merged_runs": 1, "wall_s": 5.0}, {"x": 1}],
+        "daily": [{"bucket": "d1", "runs": 2, "attributed_cost_usd": 1.5}],
+        "monthly": [{"bucket": "m1", "runs": 2}],
+    }
+    d.update(kw)
+    return d
+
+
+def test_disk_extraction_and_hotspots() -> None:
+    tel = {
+        "disks": [
+            {"mount": "/", "used_pct": 91.5, "free_gb": 3.0, "low_disk": True},
+            {"mount": "/home", "used_pct": 40.0, "free_gb": 100.0},
+            "junk",
+        ],
+        "disk_pressure": False,
+    }
+    s, _ = parse_workspace_snapshot(tgt("a"), snap(telemetry=tel), checked_utc="t")
+    assert (s.disk_used_pct, s.disk_free_gb, s.disk_pressure) == (91.5, 3.0, True)
+    assert s.memory_pressure is False
+    s2, _ = parse_workspace_snapshot(
+        tgt("b"), snap(telemetry={"disk_pressure": True}), checked_utc="t"
+    )
+    assert s2.disk_pressure and s2.disk_used_pct is None and s2.disk_free_gb is None
+    s3, _ = parse_workspace_snapshot(tgt("c"), snap(), checked_utc="t")
+    assert not s3.disk_pressure
+    o = aggregate_fleet([s, s2, s3, summ("m", memory_pressure=True, mem_pct=95.0)], [])
+    assert o.aggregates.hotspots == ("m", "a", "b")
+
+
+def test_previews_bounded_and_scrubbed() -> None:
+    workers = [
+        {"worker_id": f"w{i}", "state": "building", "bead_id": f"b{i}", "elapsed_s": float(i)}
+        for i in range(12)
+    ] + [{"worker_id": "idle", "state": "idle"}]
+    workers[0]["bead_id"] = f"x{TOKEN}" + "y" * 500
+    prs = [
+        {"number": i, "title": "t" * 500, "is_draft": i == 0, "ci_state": "passed", "url": "u"}
+        for i in range(15)
+    ]
+    prs[1]["has_needs_owner"] = True
+    payload = snap(drain={"active_workers": workers}, prs={"prs": prs})
+    s, _ = parse_workspace_snapshot(
+        tgt("a"), payload, checked_utc="t", scrub=lambda t: t.replace(TOKEN, "[R]")
+    )
+    assert len(s.active_worker_details) == 8
+    assert len(s.open_pr_details) == 10 and s.open_prs == 15
+    assert TOKEN not in json.dumps(s.to_dict()) and "[R]" in s.active_worker_details[0].bead_id
+    assert len(s.active_worker_details[0].bead_id) <= 80
+    assert len(s.open_pr_details[0].title) == 200
+    assert s.open_pr_details[0].is_draft and s.open_pr_details[1].has_blocker
+    assert s.open_pr_details[0].ci_status == "passed"
+
+
+def test_workspace_analytics_and_fallback() -> None:
+    s, _ = parse_workspace_snapshot(
+        tgt("a"), snap(analytics=_analytics_payload(), budget={"spend_usd": 9.0}), checked_utc="t"
+    )
+    assert s.total_attributed_cost_usd == 2.0 and s.tasks_merged == 1
+    assert s.cost_per_merged_task_usd == 2.0 and s.total_wall_s == 100.0
+    old = snap(
+        drain={"metrics": {"total_runs": 4, "merged_count": 2, "total_cost_usd": 1.0}},
+        budget={"spend_usd": 7.5},
+    )
+    a = fa.parse_workspace_analytics(tgt("old"), old, repo_slug="o/r")
+    p = a.projects[0]
+    assert (p.total_tasks, p.merged_tasks, p.raw_cost_usd) == (4, 2, 1.0)
+    assert (p.attributed_cost_usd, p.litellm_spend_usd) == (1.0, 7.5)
+    assert p.cost_per_merged_task_usd == 0.5 and a.tasks == ()
+    empty = fa.parse_workspace_analytics(tgt("e"), {})
+    assert empty.projects[0].cost_per_merged_task_usd is None
+
+
+def test_fleet_analytics_rollup_via_aggregator() -> None:
+    def fn(req: Any) -> Any:
+        if "/w1." in req.full_url:
+            body = snap(analytics=_analytics_payload(), budget={"spend_usd": 5.0})
+        else:
+            body = snap(
+                drain={"metrics": {"total_runs": 1, "merged_count": 1, "total_cost_usd": 4}}
+            )
+        return Resp(json.dumps(body).encode())
+
+    o = agg(Recorder(fn), [tgt("w1"), tgt("w2"), tgt("w3", status="stopped")]).get_overview()
+    an = o.analytics
+    assert an is not None
+    assert {p.slug for p in an.projects} == {"w1", "w2"}
+    assert {t.project_slug for t in an.tasks} == {"w1"}
+    assert [t.bead_id for t in an.tasks] == ["b1", "b2"]
+    assert len(an.tasks[0].runs) == 1
+    assert [e.project_slug for e in an.epics] == ["w1"]
+    assert [b.bucket for b in an.hourly] == ["h1"] and an.daily[0].attributed_cost_usd == 1.5
+    assert an.monthly[0].runs == 2 and an.generated_utc
+
+
+def test_aggregate_analytics_merges_buckets() -> None:
+    def part(slug: str) -> Any:
+        return fa.parse_workspace_analytics(tgt(slug), snap(analytics=_analytics_payload()))
+
+    merged = fa.aggregate_analytics([part("a"), part("b")], generated_utc="g")
+    assert merged.generated_utc == "g"
+    assert merged.hourly[0].runs == 2 and merged.hourly[0].wall_s == 10.0
+    assert merged.daily[0].attributed_cost_usd == 3.0
+    assert [t.project_slug for t in merged.tasks] == ["a", "b", "a", "b"]
+
+
+def test_analytics_secrets_scrubbed(monkeypatch: pytest.MonkeyPatch) -> None:
+    ana = _analytics_payload()
+    ana["tasks"][0]["title"] = f"leak {TOKEN}"
+    ana["epics"][0]["title"] = f"leak {LLM}"
+    monkeypatch.setenv("LITELLM_API_KEY", LLM)
+    body = json.dumps(snap(analytics=ana)).encode()
+    a = FleetAggregator(
+        lambda: ((tgt("a"),), "static", ""),
+        coder_url=CODER,
+        token_provider=lambda: TOKEN,
+        opener=Recorder(lambda r: Resp(body)),
+    )
+    blob = json.dumps(a.get_overview().to_dict())
+    assert TOKEN not in blob and LLM not in blob and "leak" in blob
+
+
+def test_host_sampler_attached_and_failures_isolated() -> None:
+    from factory_dashboard.models import HostTelemetrySnapshot
+
+    host = HostTelemetrySnapshot(available=True, hostname=f"h-{TOKEN}", cpu_pct=1.0)
+    a = FleetAggregator(
+        lambda: ((), "none", ""), token_provider=lambda: TOKEN, host_sampler=lambda: host
+    )
+    h = a.get_overview().host
+    assert h is not None and h.available and TOKEN not in h.hostname
+
+    def boom() -> Any:
+        raise RuntimeError(f"bad {TOKEN}")
+
+    o = FleetAggregator(
+        lambda: ((), "none", ""), token_provider=lambda: TOKEN, host_sampler=boom
+    ).get_overview()
+    assert o.host is not None and not o.host.available
+    assert "RuntimeError" in o.host.error and TOKEN not in o.host.error
+
+    bad = FleetAggregator(lambda: ((), "none", ""), host_sampler=lambda: "x")  # type: ignore[arg-type,return-value]
+    assert bad.get_overview().host is not None and not bad.get_overview().host.available  # type: ignore[union-attr]
+    assert FleetAggregator(lambda: ((), "none", "")).get_overview().host is None
+
+    def targets_boom() -> Any:
+        raise RuntimeError("x")
+
+    o2 = FleetAggregator(targets_boom, host_sampler=lambda: host).get_overview()
+    assert o2.host is not None and o2.analytics is not None
+    json.dumps(o2.to_dict(), allow_nan=False)
+
+
+def test_disk_only_pressure_raises_alert_without_blocker_count() -> None:
+    s, alerts = parse_workspace_snapshot(
+        tgt("d"), snap(telemetry={"disk_pressure": True}), checked_utc="t"
+    )
+    assert s.blocker_prs == 0
+    assert len(alerts) == 1 and alerts[0].pr_number == 0
+    assert not alerts[0].has_external_blocker and not alerts[0].has_needs_owner
+    o = aggregate_fleet([s], list(alerts))
+    assert o.aggregates.hotspots == ("d",)
+    assert o.aggregates.total_blocker_alerts == 0 and len(o.alerts) == 1
+
+
+def test_fleet_analytics_preserves_all_task_and_epic_rollups() -> None:
+    costs = {"raw_cost_usd": 1200.0, "attributed_cost_usd": 1000.0}
+    tasks = [{"bead_id": f"b{i}"} for i in range(500)] + [
+        {"bead_id": "b500", "epic_id": "e200", "merged": True, **costs}
+    ]
+    epics = [{"epic_id": f"e{i}"} for i in range(200)] + [{"epic_id": "e200", **costs}]
+    payload = snap(
+        analytics=_analytics_payload(
+            tasks=tasks,
+            epics=epics,
+            total_raw_cost_usd=costs["raw_cost_usd"],
+            total_attributed_cost_usd=costs["attributed_cost_usd"],
+        )
+    )
+    body = json.dumps(payload).encode()
+    overview = agg(Recorder(lambda r: Resp(body)), [tgt("p")]).get_overview()
+
+    assert overview.workspaces[0].reachable
+    analytics = overview.analytics
+    assert analytics is not None
+    project = analytics.projects[0]
+    assert (project.total_tasks, project.merged_tasks) == (501, 1)
+    assert project.cost_per_merged_task_usd == 1000.0
+    assert len(analytics.tasks) == 501
+    assert len(analytics.epics) == 201
+    assert (analytics.tasks[0].project_slug, analytics.tasks[0].bead_id) == ("p", "b500")
+    assert (analytics.epics[0].project_slug, analytics.epics[0].epic_id) == ("p", "e200")
+    for rows in (analytics.tasks, analytics.epics):
+        assert sum(row.raw_cost_usd for row in rows) == project.raw_cost_usd == 1200.0
+        assert sum(row.attributed_cost_usd for row in rows) == project.attributed_cost_usd == 1000.0
+
+
+def test_bucket_merge_stays_finite() -> None:
+    b = fa.TimeBucketMetrics(bucket="h", runs=1, merged_runs=0, wall_s=1e308)
+    snap_b = fa.FleetAnalyticsSnapshot(hourly=(b,))
+    out = fa.aggregate_analytics([snap_b, snap_b])
+    json.dumps(out.to_dict(), allow_nan=False)
+
+
+GH = "ghp_SENTINEL_github_token"
+
+
+def test_overview_scrubs_all_credentials_in_new_fields(monkeypatch: pytest.MonkeyPatch) -> None:
+    from factory_dashboard.models import DiskMountMetrics, HostTelemetrySnapshot, TelemetrySample
+
+    env_token = "environment-session-secret-ALPHA"
+    monkeypatch.setenv("CODER_API_TOKEN", env_token)
+    monkeypatch.setenv("LITELLM_API_KEY", LLM)
+    monkeypatch.setenv("GITHUB_TOKEN", GH)
+    leak = f"{TOKEN}|{env_token}|{LLM}|{GH}"
+    ana = _analytics_payload()
+    ana["tasks"][0]["title"] = leak
+    ana["epics"][0]["title"] = leak
+    payload = snap(
+        analytics=ana,
+        prs={"prs": [{"number": 1, "title": leak, "url": leak}]},
+        workspace={"repo_slug": leak},
+    )
+    host = HostTelemetrySnapshot(
+        available=True,
+        disks=(DiskMountMetrics(mount=f"/m/{leak}"),),
+        checked_utc=f"checked {leak}",
+        history=(TelemetrySample(ts_utc=f"sample {leak}", cpu_pct=17.5),),
+    )
+    body = json.dumps(payload).encode()
+    a = FleetAggregator(
+        lambda: ((tgt(f"s-{TOKEN}"),), "static", ""),
+        coder_url=CODER,
+        token_provider=lambda: TOKEN,
+        host_sampler=lambda: host,
+        opener=Recorder(lambda r: Resp(body)),
+    )
+    overview = a.get_overview()
+    blob = json.dumps(overview.to_dict())
+    assert not any(secret in blob for secret in (TOKEN, env_token, LLM, GH))
+    assert overview.host is not None and overview.host.available
+    assert overview.host.history[0].cpu_pct == 17.5
+
+
+@pytest.mark.parametrize("env_token", ["environment-session-secret-ALPHA", f"{TOKEN}-env"])
+def test_overview_scrubs_coder_tokens_before_preview_cap(
+    monkeypatch: pytest.MonkeyPatch, env_token: str
+) -> None:
+    monkeypatch.setenv("CODER_API_TOKEN", f" {env_token} ")
+    prefix = "x" * (201 - len(env_token))
+    suffix = "y" * 200
+    title = f"{prefix}{env_token} {TOKEN}{suffix}"
+    body = json.dumps(snap(prs={"prs": [{"number": 1, "title": title}]})).encode()
+    opener = Recorder(lambda r: Resp(body))
+    a = agg(opener, [tgt("a")], token_provider=lambda: TOKEN)
+
+    preview = a.get_overview().workspaces[0].open_pr_details[0]
+
+    assert preview.title == f"{prefix}{REDACTED} {REDACTED}{suffix}"[:200]
+    assert opener.reqs[0][0].get_header("Coder-session-token") == TOKEN
+
+
+def test_large_analytics_fetch_stays_within_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_API_KEY", LLM)
+    monkeypatch.setenv("GITHUB_TOKEN", GH)
+    tasks = [
+        {
+            "bead_id": f"b{i}",
+            "title": "t" * 20,
+            "runs": [{"ts_utc": "t", "outcome": "x", "wall_s": 1, "pr_url": "u"}] * 4,
+        }
+        for i in range(500)
+    ]
+    body = json.dumps(snap(analytics={"available": True, "tasks": tasks})).encode()
+    a = FleetAggregator(
+        lambda: ((tgt("big"),), "static", ""),
+        coder_url=CODER,
+        token_provider=lambda: TOKEN,
+        opener=Recorder(lambda r: Resp(body)),
+    )
+    o = a.get_overview()
+    assert o.workspaces[0].reachable and o.analytics is not None
+    assert len(o.analytics.tasks) == 500

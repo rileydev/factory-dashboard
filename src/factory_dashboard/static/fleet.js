@@ -69,7 +69,7 @@
     c.appendChild(el("h2", "Blocker alerts (" + alerts.length + ")"));
     alerts.forEach(function (a) {
       var row = el("div", null, "alert-item");
-      row.appendChild(badge(a.has_external_blocker ? "external-blocker" : "needs-owner", "bad"));
+      row.appendChild(badge(a.has_external_blocker ? "external-blocker" : a.has_needs_owner ? "needs-owner" : "low-disk", "bad"));
       row.appendChild(el("strong", a.workspace_slug));
       row.appendChild(safeLink(a.pr_url, (a.repo_slug || "") + "#" + fmt(a.pr_number)));
       row.appendChild(el("span", a.title || a.bead_id));
