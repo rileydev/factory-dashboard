@@ -16,6 +16,7 @@ ASSETS = ("fleet.html", "fleet.css", "fleet.js")
 UNSAFE_SINKS = ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(")
 DOM_IDS = (
     "fleet-header",
+    "fleet-discovery",
     "fleet-kpis",
     "fleet-alerts",
     "fleet-hotspots",
@@ -164,7 +165,8 @@ function startFleet(pathname = '/', basePath = '') {
     click() { this.listeners.click(); }
   }
 
-  const elements = new Map(), streams = [], requests = [];
+  const elements = new Map(), streams = [], requests = [], timers = new Map();
+  let nextTimer = 0;
   function get(id) {
     if (!elements.has(id)) elements.set(id, new Element());
     return elements.get(id);
@@ -187,13 +189,18 @@ function startFleet(pathname = '/', basePath = '') {
   vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), {
     window: { location: { pathname }, __BASE_PATH__: basePath },
     document, EventSource,
-    setInterval: () => 1,
-    clearInterval: () => {},
+    setInterval: (callback, delay) => {
+      assert.equal(delay, 10000);
+      timers.set(++nextTimer, callback);
+      return nextTimer;
+    },
+    clearInterval: (id) => timers.delete(id),
     fetch: (url) => new Promise((resolve) => requests.push({ url, resolve })),
   });
   ready();
   return {
     get, streams, requests,
+    tickPolling: () => timers.forEach((callback) => callback()),
     publish: (snapshot) => streams[0].listeners.fleet({ data: JSON.stringify(snapshot) }),
     respond: async (index, snapshot, status = 200) => {
       requests[index].resolve({ ok: status === 200, status, json: async () => snapshot });
@@ -278,6 +285,78 @@ def test_superseded_overview_responses_do_not_change_the_page() -> None:
   assert.equal(updated.textContent, 'updated latest refresh');
   assert.equal(alerts.hidden, false);
 })().catch((error) => { console.error(error); process.exitCode = 1; });
+""")
+
+
+def test_slow_automatic_polls_can_complete_without_being_superseded() -> None:
+    _run_fleet_js("""
+(async () => {
+  const { get, streams, requests, tickPolling, publish, respond } = startFleet();
+  const updated = get('fleet-updated');
+
+  streams[0].onerror();
+  tickPolling();
+  tickPolling();
+  assert.equal(requests.length, 1);
+  await respond(0, { generated_utc: 'slow fallback' });
+  assert.equal(updated.textContent, 'updated slow fallback');
+
+  tickPolling();
+  assert.equal(requests.length, 2);
+  await respond(1, null, 503);
+  tickPolling();
+  assert.equal(requests.length, 3);
+
+  publish({ generated_utc: 'newer live snapshot' });
+  await respond(2, { generated_utc: 'stale fallback' });
+  assert.equal(updated.textContent, 'updated newer live snapshot');
+  tickPolling();
+  assert.equal(requests.length, 3);
+})().catch((error) => { console.error(error); process.exitCode = 1; });
+""")
+
+
+def test_discovery_error_distinguishes_unavailable_counts_from_zeroes() -> None:
+    _run_fleet_js("""
+const { get, publish } = startFleet();
+const discovery = get('fleet-discovery');
+const kpis = get('fleet-kpis'), factories = get('fleet-workspaces');
+const hotspots = get('fleet-hotspots'), alerts = get('fleet-alerts');
+const aggregates = {
+  total_factories: 0, running_factories: 0, paused_factories: 0,
+  unavailable_factories: 0, total_active_builders: 0, total_open_prs: 0,
+  total_blocker_alerts: 0, hotspots: [], combined_spend_usd: 0,
+};
+const empty = { aggregates, workspaces: [], alerts: [], discovery_error: '' };
+const counts = () => kpis.children.slice(0, 8).map((kpi) => kpi.firstChild.textContent);
+const error = '<upstream> unavailable';
+
+publish({ ...empty, discovery_error: error });
+assert.equal(discovery.hidden, false);
+assert.equal(discovery.firstChild.textContent, 'Fleet discovery unavailable');
+assert.equal(discovery.children[1].textContent, error);
+assert.deepEqual(counts(), Array(8).fill('—'));
+assert.equal(kpis.children[8].children[1].textContent, 'Spend — / —');
+assert.equal(factories.children[1].textContent, 'Factory list unavailable.');
+assert.equal(hotspots.children[1].textContent, 'Memory-pressure hotspots unavailable.');
+
+publish({
+  ...empty,
+  discovery_error: 'workspace skipped',
+  aggregates: { ...aggregates, total_factories: 1 },
+  workspaces: [{ slug: 'factory' }],
+  alerts: [{ workspace_slug: 'factory', bead_id: 'fd-1', has_external_blocker: true }],
+});
+assert.equal(discovery.firstChild.textContent, 'Fleet discovery incomplete');
+assert.equal(counts()[0], '1');
+assert.equal(factories.children[1].children.length, 1);
+assert.equal(alerts.hidden, false);
+
+publish(empty);
+assert.equal(discovery.hidden, true);
+assert.deepEqual(counts(), Array(8).fill('0'));
+assert.equal(factories.children[1].textContent, 'No factories discovered.');
+assert.equal(hotspots.children[1].textContent, 'No memory-pressure hotspots.');
 """)
 
 

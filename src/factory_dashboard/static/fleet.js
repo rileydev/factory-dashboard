@@ -39,7 +39,15 @@
   }
 
   // ---- overview rendering ----
-  function renderKpis(a) {
+  function renderDiscovery(error, hasWorkspaces) {
+    var c = $("fleet-discovery"); clear(c);
+    c.hidden = !error;
+    if (!error) { return; }
+    c.appendChild(el("h2", hasWorkspaces ? "Fleet discovery incomplete" : "Fleet discovery unavailable"));
+    c.appendChild(el("p", error));
+    if (hasWorkspaces) { c.appendChild(el("p", "Totals cover discovered factories only.")); }
+  }
+  function renderKpis(a, discoveryUnavailable) {
     var c = $("fleet-kpis"); clear(c);
     c.appendChild(kpi("Factories", fmt(a.total_factories)));
     c.appendChild(kpi("Running", fmt(a.running_factories)));
@@ -49,9 +57,9 @@
     c.appendChild(kpi("Open PRs", fmt(a.total_open_prs)));
     c.appendChild(kpi("Blocker alerts", fmt(a.total_blocker_alerts)));
     var hs = Array.isArray(a.hotspots) ? a.hotspots : [];
-    c.appendChild(kpi("Hotspots", String(hs.length)));
+    c.appendChild(kpi("Hotspots", discoveryUnavailable ? "—" : fmt(hs.length)));
     var sp = kpi("Spend " + money(a.combined_spend_usd) + " / " + money(a.combined_max_budget_usd), percent(a.combined_utilization_pct), "wide");
-    sp.appendChild(meter(a.combined_utilization_pct, num(a.combined_utilization_pct) >= 80));
+    if (!discoveryUnavailable) { sp.appendChild(meter(a.combined_utilization_pct, num(a.combined_utilization_pct) >= 80)); }
     c.appendChild(sp);
   }
   function renderAlerts(alerts) {
@@ -72,10 +80,13 @@
       c.appendChild(row);
     });
   }
-  function renderHotspots(hs) {
+  function renderHotspots(hs, discoveryUnavailable) {
     var c = $("fleet-hotspots"); clear(c);
     c.appendChild(el("h2", "Hotspots"));
-    if (!hs.length) { c.appendChild(el("span", "No memory-pressure hotspots.", "muted")); return; }
+    if (!hs.length) {
+      c.appendChild(el("span", discoveryUnavailable ? "Memory-pressure hotspots unavailable." : "No memory-pressure hotspots.", "muted"));
+      return;
+    }
     hs.forEach(function (h) { c.appendChild(el("span", h, "hotspot")); });
   }
   function actionBtn(label, slug, tab) {
@@ -112,26 +123,32 @@
     card.appendChild(acts);
     return card;
   }
-  function renderWorkspaces(ws) {
+  function renderWorkspaces(ws, discoveryUnavailable) {
     var c = $("fleet-workspaces"); clear(c);
     c.appendChild(el("h2", "Factories"));
-    if (!ws.length) { c.appendChild(el("p", "No factories discovered.", "muted")); return; }
+    if (!ws.length) {
+      c.appendChild(el("p", discoveryUnavailable ? "Factory list unavailable." : "No factories discovered.", "muted"));
+      return;
+    }
     var g = el("div", null, "cards");
     ws.forEach(function (w) { g.appendChild(renderCard(w)); });
     c.appendChild(g);
   }
   function render(data) {
     if (!data || typeof data !== "object") { return; }
-    var a = data.aggregates || {};
-    renderKpis(a);
+    var ws = Array.isArray(data.workspaces) ? data.workspaces : [];
+    var discoveryUnavailable = Boolean(data.discovery_error) && !ws.length;
+    var a = discoveryUnavailable ? {} : (data.aggregates || {});
+    renderDiscovery(data.discovery_error, ws.length > 0);
+    renderKpis(a, discoveryUnavailable);
     renderAlerts(Array.isArray(data.alerts) ? data.alerts : []);
-    renderHotspots(Array.isArray(a.hotspots) ? a.hotspots : []);
-    renderWorkspaces(Array.isArray(data.workspaces) ? data.workspaces : []);
+    renderHotspots(Array.isArray(a.hotspots) ? a.hotspots : [], discoveryUnavailable);
+    renderWorkspaces(ws, discoveryUnavailable);
     $("fleet-updated").textContent = data.generated_utc ? "updated " + data.generated_utc : "";
   }
 
   // ---- transport: SSE with polling fallback ----
-  var es = null, pollTimer = null, overviewVersion = 0;
+  var es = null, pollTimer = null, pollInFlight = false, overviewVersion = 0;
   function setConn(text, cls) { var e = $("fleet-conn"); e.textContent = text; e.className = "badge " + cls; }
   function fetchOverview() {
     var version = ++overviewVersion;
@@ -139,11 +156,16 @@
       .then(function (data) { if (version === overviewVersion) { render(data); } })
       .catch(function (e) { if (version === overviewVersion) { setConn("error: " + e.message, "bad"); } });
   }
+  function pollOverview() {
+    if (pollInFlight) { return; }
+    pollInFlight = true;
+    fetchOverview().finally(function () { pollInFlight = false; });
+  }
   function startPolling() {
     if (pollTimer) { return; }
     setConn("polling", "warn");
-    fetchOverview();
-    pollTimer = setInterval(fetchOverview, POLL_MS);
+    pollOverview();
+    pollTimer = setInterval(pollOverview, POLL_MS);
   }
   function stopPolling() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
   function connect() {
