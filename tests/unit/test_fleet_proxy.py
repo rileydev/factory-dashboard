@@ -33,6 +33,7 @@ BASE = f"{ORIGIN}/@owner/team.main/apps/factory-dashboard/"
 TOKEN = "coder/test+token"
 BUDGET_KEY = "llm/test+key"
 SNAPSHOT = parse_fleet_proxy_path("/api/fleet/team/snapshot")
+LOGS = parse_fleet_proxy_path("/api/fleet/team/logs")
 STREAM = parse_fleet_proxy_path("/api/fleet/team/logs/stream")
 
 
@@ -137,6 +138,8 @@ def test_strip_upstream_headers() -> None:
         *((name.title(), "sensitive") for name in STRIPPED_RESPONSE_HEADERS),
         ("sEt-CoOkIe", "secret"),
         ("AUTHORIZATION", "secret"),
+        ("aUtHeNtIcAtIoN-iNfO", "session metadata"),
+        ("pRoXy-AuThEnTiCaTiOn-InFo", "proxy session metadata"),
         ("Coder-Session-Token", "secret"),
         ("X-CODER-Metadata", "secret"),
         ("SeT-CoOkIe2", "secret"),
@@ -267,6 +270,8 @@ def test_404_passthrough_scrubs_body_and_headers(
         ("Content-Length", str(len(body))),
         ("X-Note", TOKEN),
         ("X-Coder-Trace", TOKEN),
+        ("Authentication-Info", 'nextnonce="workspace-session"'),
+        ("Proxy-Authentication-Info", 'nextnonce="proxy-session"'),
         ("Location", f"{ORIGIN}/{TOKEN}"),
     )
     fp = Response(body)
@@ -855,16 +860,19 @@ def test_404_scrubs_json_independent_of_media_type(
     assert response.closed
 
 
+ESCAPED_DIAGNOSTICS = [
+    pytest.param(r'{"credential":"\u0063oder\/test+token"}', id="serialized-json"),
+    pytest.param(
+        r'workspace diagnostic: {"credential":"\u0063oder\/test+token', id="truncated-json"
+    ),
+    pytest.param(
+        json.dumps(r'{"credential":"\u0063oder\/test+token"}'), id="doubly-serialized-json"
+    ),
+]
+
+
 @pytest.mark.parametrize("stream", [False, True], ids=["fetch", "stream"])
-@pytest.mark.parametrize(
-    "diagnostic",
-    [
-        r'{"credential":"\u0063oder\/test+token"}',
-        r'workspace diagnostic: {"credential":"\u0063oder\/test+token',
-        json.dumps(r'{"credential":"\u0063oder\/test+token"}'),
-    ],
-    ids=["serialized-json", "truncated-json", "doubly-serialized-json"],
-)
+@pytest.mark.parametrize("diagnostic", ESCAPED_DIAGNOSTICS)
 def test_404_with_unresolved_escapes_in_json_diagnostic_uses_safe_body(
     stream: bool, diagnostic: str
 ) -> None:
@@ -880,6 +888,44 @@ def test_404_with_unresolved_escapes_in_json_diagnostic_uses_safe_body(
         assert (status, content_type, b"".join(chunks)) == (404, "text/plain", expected)
     else:
         assert proxy.fetch(SNAPSHOT) == ProxyResult(404, "text/plain", expected)
+    assert response.closed
+
+
+@pytest.mark.parametrize("delivery", ["logs", "buffered-sse", "live-sse"])
+@pytest.mark.parametrize("diagnostic", ESCAPED_DIAGNOSTICS)
+def test_successful_logs_redact_nested_diagnostic_without_losing_other_fields(
+    delivery: str, diagnostic: str
+) -> None:
+    payload = json.dumps({"message": diagnostic, "level": "warn"}).encode()
+    if delivery == "logs":
+        response = Response(payload, headers=_headers(("Content-Type", "application/json")))
+        result = _sse_proxy(response).fetch(LOGS)
+        assert result.status == 200
+        body = result.body
+    else:
+        event = b"id: 1\ndata: " + payload + b"\n\n"
+        response = Response(event, headers=_headers(*SSE_HEADERS))
+        proxy = _sse_proxy(response)
+        if delivery == "live-sse":
+            status, _, chunks = proxy.stream_sse(STREAM)
+            assert status == 200
+            body = b"".join(chunks)
+        else:
+            result = proxy.fetch(STREAM)
+            assert result.status == 200
+            body = result.body
+        assert body.startswith(b"id: 1\ndata: ") and body.endswith(b"\n\n")
+        body = body.removeprefix(b"id: 1\ndata: ").removesuffix(b"\n\n")
+    assert json.loads(body) == {"message": "[REDACTED]", "level": "warn"}
+    assert response.closed
+
+
+def test_sse_redacts_unresolved_escapes_in_plain_text_diagnostic() -> None:
+    event = rb'diagnostic: {"credential":"\u0063oder\/test+token"}'
+    response = Response(b"data: " + event + b"\n\ndata: ready\n\n", headers=_headers(*SSE_HEADERS))
+    status, _, chunks = _sse_proxy(response).stream_sse(STREAM)
+    assert status == 200
+    assert b"".join(chunks) == b"data: [REDACTED]\n\ndata: ready\n\n"
     assert response.closed
 
 

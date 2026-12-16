@@ -19,12 +19,13 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 from factory_dashboard.models import FleetTarget, validate_workspace_slug
 from factory_dashboard.pr_reviews import validate_bead_id
-from factory_dashboard.telemetry import scrub_secret
+from factory_dashboard.telemetry import REDACTED, scrub_secret
 
 STRIPPED_RESPONSE_HEADERS = frozenset(
     {
         "accept-ch",
         "alt-svc",
+        "authentication-info",
         "authorization",
         "clear-site-data",
         "coder-session-token",
@@ -40,6 +41,7 @@ STRIPPED_RESPONSE_HEADERS = frozenset(
         "origin-agent-cluster",
         "origin-trial",
         "proxy-authenticate",
+        "proxy-authentication-info",
         "proxy-authorization",
         "proxy-connection",
         "referrer-policy",
@@ -295,6 +297,8 @@ def _secret_replacements(unique_strings: set[str], secrets: tuple[str, ...]) -> 
 def _scrub_json(text: str, secrets: tuple[str, ...], *, reject_nested_escapes: bool = False) -> str:
     """Scrub a JSON document through its decoded strings.
 
+    Replace strings with unresolved escapes, which may hide a secret in nested JSON.
+    Error responses can request a safe fallback for the entire body instead.
     Raises json.JSONDecodeError when ``text`` is not JSON, and ValueError when it is JSON
     that cannot be scrubbed reliably.
     """
@@ -313,11 +317,13 @@ def _scrub_json(text: str, secrets: tuple[str, ...], *, reject_nested_escapes: b
             strings: set[str] = set()
             _collect_json_strings(value, strings)
             replacements = _secret_replacements(strings, secrets)
-            if reject_nested_escapes and any(
-                "\\" in replacements.get(string, string) for string in strings
-            ):
-                # A diagnostic string may itself contain JSON with an escaped credential.
-                raise ValueError("JSON contains unresolved escapes in decoded strings.")
+            if "\\" in text:
+                for string in strings:
+                    if "\\" not in replacements.get(string, string):
+                        continue
+                    if reject_nested_escapes:
+                        raise ValueError("JSON contains unresolved escapes in decoded strings.")
+                    replacements[string] = REDACTED
             if replacements:
                 value = _replace_json_strings(value, replacements)
         # Reserialize duplicates so discarded entries cannot carry escaped credentials.
@@ -411,6 +417,8 @@ def _scrub_sse_event(lines: Sequence[bytes], secrets: tuple[str, ...]) -> bytes:
             scrubbed = _scrub_json(joined, secrets)
         except json.JSONDecodeError:
             scrubbed = _scrub(joined, secrets)
+            if "\\" in scrubbed and any(secrets):
+                scrubbed = REDACTED
         except ValueError:
             raise _unsanitizable() from None
         kept[data_at:data_at] = [f"data: {part}" for part in scrubbed.split("\n")]
