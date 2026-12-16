@@ -744,6 +744,83 @@ def test_cgroup_sampler_includes_disks_and_history(tmp_path: Path) -> None:
     assert snap.history[0].disk_used_pct == 95.0
 
 
+def test_history_worker_snapshots_preserve_rate_limit_and_360_sample_bound() -> None:
+    now = [0.0]
+    hist = _tel.TelemetryHistory(clock=lambda: now[0])
+    legacy = hist.record(2.0, 3.0, 4.0, 5.0)[0]
+    assert [legacy.workers_busy, legacy.workers_throttled, legacy.workers_idle] == [None] * 3
+    assert [legacy.shepherd_active, legacy.ready_backlog, legacy.draft_hold_count] == [None] * 3
+    now[0] = 5.0
+    samples = hist.record(2.0, 3.0, 4.0, 5.0, workers_busy=0)
+    assert samples == (legacy,)
+    for i in range(361):
+        now[0] = 10.0 * (i + 1)
+        samples = hist.record(
+            None,
+            None,
+            None,
+            None,
+            workers_busy=2,
+            workers_throttled=0,
+            workers_idle=1,
+            shepherd_active=3,
+            ready_backlog=i,
+            draft_hold_count=4,
+        )
+    assert len(samples) == 360
+    assert samples[0].ready_backlog == 1
+    assert samples[-1].to_dict() == {
+        "ts_utc": samples[-1].ts_utc,
+        "cpu_pct": None,
+        "mem_pct": None,
+        "swap_pct": None,
+        "disk_used_pct": None,
+        "workers_busy": 2,
+        "workers_throttled": 0,
+        "workers_idle": 1,
+        "shepherd_active": 3,
+        "ready_backlog": 360,
+        "draft_hold_count": 4,
+    }
+
+
+def test_telemetry_service_records_optional_workspace_counts(tmp_path: Path) -> None:
+    sampler = CgroupTelemetrySampler(
+        tmp_path,
+        tmp_path / "meminfo",
+        disk_paths=(),
+        history_min_interval_s=0,
+    )
+    counts: _tel.WorkerSnapshotCounts = {}
+    service = TelemetryService(tmp_path, sampler=sampler, worker_counts=lambda: counts)
+    assert service.get_system_telemetry().available is False
+    counts = _tel.WorkerSnapshotCounts(
+        workers_busy=0,
+        workers_idle=2,
+        workers_throttled=1,
+        shepherd_active=3,
+        ready_backlog=0,
+        draft_hold_count=4,
+    )
+    with_counts = service.get_system_telemetry()
+    assert with_counts.available is True
+    recorded = with_counts.history[0]
+    assert (recorded.workers_busy, recorded.workers_idle, recorded.ready_backlog) == (0, 2, 0)
+    assert (recorded.workers_throttled, recorded.shepherd_active, recorded.draft_hold_count) == (
+        1,
+        3,
+        4,
+    )
+
+    (tmp_path / "memory.current").write_text("500\n")
+    (tmp_path / "memory.max").write_text("1000\n")
+    service = TelemetryService(tmp_path, sampler=sampler)
+    legacy = service.get_system_telemetry()
+    assert legacy.history[0] == recorded
+    assert legacy.history[1].mem_pct == 50
+    assert legacy.history[1].ready_backlog is None
+
+
 def test_cgroup_sampler_distinguishes_missing_home_from_shared_mount(tmp_path: Path) -> None:
     def stat(path: str) -> _NS:
         if path == "/home":
