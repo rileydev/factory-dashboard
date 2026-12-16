@@ -6,12 +6,15 @@ import dataclasses
 import json
 import re
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from factory_dashboard import __version__
 from factory_dashboard.models import (
+    FLEET_SCHEMA_VERSION,
     SNAPSHOT_SCHEMA_VERSION,
+    WORKSPACE_SLUG_RE,
     AttemptedBead,
     BeadsBacklog,
     BudgetSnapshot,
@@ -21,7 +24,12 @@ from factory_dashboard.models import (
     DrainMetrics,
     DrainSnapshot,
     FactoryPR,
+    FleetAggregateMetrics,
+    FleetBlockerAlert,
+    FleetOverviewSnapshot,
     FleetSnapshot,
+    FleetTarget,
+    FleetWorkspaceSummary,
     HttpSecurityPolicy,
     LogEntry,
     LogTail,
@@ -33,14 +41,18 @@ from factory_dashboard.models import (
     SystemTelemetry,
     WorkerSlot,
     WorkspaceIdentity,
+    parse_coder_base_path,
     to_plain,
     utc_now,
+    validate_workspace_slug,
 )
 
 
 def test_version_and_schema_constants() -> None:
     assert __version__ == "0.1.0"
     assert SNAPSHOT_SCHEMA_VERSION == "factory-dashboard.snapshot.v1"
+    assert FLEET_SCHEMA_VERSION == "factory-dashboard.fleet.v1"
+    assert WORKSPACE_SLUG_RE.pattern == r"^[a-z0-9][a-z0-9-]{0,63}$"
 
 
 def test_utc_now_format() -> None:
@@ -74,11 +86,22 @@ def test_dashboard_config_defaults_and_serialization() -> None:
     assert cfg.advisory_status_contexts == ("vercel",)
     assert cfg.state_dir.name == "gc-city"
     assert cfg.supervisor_toml.name == "supervisor.toml"
+    assert cfg.fleet_mode is False
+    assert cfg.coder_url == ""
+    assert cfg.coder_token_file is None
+    assert cfg.coder_workspace_query == ""
+    assert cfg.coder_app_slug == "factory-dashboard"
+    assert cfg.fleet_targets_file is None
+    assert cfg.fleet_cache_ttl_s == 8.0
+    assert cfg.fleet_request_timeout_s == 5.0
+    assert cfg.fleet_max_workers == 8
 
     d = cfg.to_dict()
     assert isinstance(d["state_dir"], str)
     assert isinstance(d["supervisor_toml"], str)
     assert d["advisory_status_contexts"] == ["vercel"]
+    assert d["fleet_mode"] is False
+    assert d["coder_workspace_query"] == ""
     assert json.loads(json.dumps(d))["port"] == 8374
 
 
@@ -93,6 +116,61 @@ def test_http_security_policy_serialization_and_immutability() -> None:
 
     with pytest.raises(dataclasses.FrozenInstanceError):
         policy.configured_base_path = "/other"  # type: ignore[misc]
+
+
+@pytest.mark.parametrize(
+    "valid",
+    ["a", "0", "factory-dashboard", "a1-b2-c3", "a" * 64],
+)
+def test_validate_workspace_slug_accepts_valid(valid: str) -> None:
+    assert validate_workspace_slug(valid) == valid
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "",
+        "-a",
+        "a" * 65,
+        "Upper",
+        "A-1",
+        "a_b",
+        "a/b",
+        "../etc",
+        "ws.main",
+        "ws ",
+        " ws",
+        123,
+        None,
+    ],
+)
+def test_validate_workspace_slug_rejects_invalid(invalid: Any) -> None:
+    with pytest.raises(ValueError):
+        validate_workspace_slug(invalid)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("/@harold/factory-dashboard.main/apps/factory-dashboard", ("harold", "factory-dashboard")),
+        ("/@harold/factory-dashboard/apps/factory-dashboard", ("harold", "factory-dashboard")),
+        ("/@harold/ws-1.agent_2/apps/dash/", ("harold", "ws-1")),
+        ("/@user.name/my-ws.dev/apps/app-1", ("user.name", "my-ws")),
+        ("", ("", "")),
+        ("/", ("", "")),
+        ("/proxy", ("", "")),
+        ("/@harold/ws-1", ("", "")),
+        ("/@harold/ws-1/apps/", ("", "")),
+        ("/@harold/ws-1/apps/dash?x=1", ("", "")),
+        ("/@harold/ws-1/apps/dash#frag", ("", "")),
+    ],
+)
+def test_parse_coder_base_path(raw: str, expected: tuple[str, str]) -> None:
+    assert parse_coder_base_path(raw) == expected
+
+
+def test_parse_coder_base_path_non_str() -> None:
+    assert parse_coder_base_path(None) == ("", "")  # type: ignore[arg-type]
 
 
 def test_nested_fleet_snapshot_round_trip() -> None:
@@ -242,3 +320,105 @@ def test_default_fleet_snapshot_has_independent_defaults() -> None:
     assert snap1.prs.review_index is not snap2.prs.review_index
     assert snap1.drain.available is False
     assert snap1.drain.state == "missing"
+
+
+def test_fleet_overview_dtos_round_trip_and_immutability() -> None:
+    target = FleetTarget(
+        slug="factory-dashboard",
+        owner="harold",
+        workspace_name="factory-dashboard",
+        workspace_id="ws-1",
+        app_url="https://personal-coder.tail45687c.ts.net/@harold/factory-dashboard.main/apps/factory-dashboard",
+        api_base_url="https://personal-coder.tail45687c.ts.net/@harold/factory-dashboard.main/apps/factory-dashboard",
+        repo_slug="rileydev/factory-dashboard",
+    )
+    alert = FleetBlockerAlert(
+        workspace_slug="factory-dashboard",
+        repo_slug="rileydev/factory-dashboard",
+        pr_number=12,
+        bead_id="fd-k3t",
+        title="Proxy PR",
+        pr_url="https://github.com/rileydev/factory-dashboard/pull/12",
+        app_url=target.app_url,
+        has_external_blocker=True,
+        has_needs_owner=False,
+        mergify_state="dequeued",
+        ci_state="failed",
+        updated_at="2026-12-16T04:00:00Z",
+    )
+    summary = FleetWorkspaceSummary(
+        slug="factory-dashboard",
+        owner="harold",
+        workspace_name="factory-dashboard",
+        workspace_id="ws-1",
+        repo_slug="rileydev/factory-dashboard",
+        app_url=target.app_url,
+        reachable=True,
+        status="running",
+        drain_state="running",
+        active_builders=3,
+        workers_configured=3,
+        open_prs=2,
+        blocker_prs=1,
+        beads_factory_ready=5,
+        spend_usd=36.65,
+        max_budget_usd=100.0,
+        remaining_usd=63.35,
+        utilization_pct=36.65,
+        key_alias="personal-factory-dashboard",
+        cpu_pct=42.5,
+        mem_used_mb=6144.0,
+        mem_limit_mb=8192.0,
+        mem_avail_mb=2048.0,
+        mem_pct=75.0,
+        swap_used_mb=256.0,
+        swap_limit_mb=2048.0,
+        swap_pct=12.5,
+        memory_pressure=False,
+        generated_utc="2026-12-16T04:00:00Z",
+        checked_utc="2026-12-16T04:00:01Z",
+    )
+    aggregates = FleetAggregateMetrics(
+        total_factories=1,
+        running_factories=1,
+        total_active_builders=3,
+        total_open_prs=2,
+        total_blocker_alerts=1,
+        total_beads_factory_ready=5,
+        combined_spend_usd=36.65,
+        combined_max_budget_usd=100.0,
+        combined_remaining_usd=63.35,
+        combined_utilization_pct=36.65,
+        hotspots=("countyzoning",),
+    )
+    overview = FleetOverviewSnapshot(
+        generated_utc="2026-12-16T04:00:01Z",
+        coder_url="https://personal-coder.tail45687c.ts.net",
+        discovery_source="coder",
+        aggregates=aggregates,
+        alerts=(alert,),
+        workspaces=(summary,),
+    )
+
+    assert target.to_dict()["source"] == "coder"
+    decoded = json.loads(json.dumps(overview.to_dict()))
+    assert decoded["schema_version"] == FLEET_SCHEMA_VERSION
+    assert decoded["aggregates"]["hotspots"] == ["countyzoning"]
+    assert decoded["alerts"][0]["has_external_blocker"] is True
+    assert decoded["workspaces"][0]["spend_usd"] == 36.65
+
+    default_a = FleetOverviewSnapshot()
+    default_b = FleetOverviewSnapshot()
+    assert default_a.schema_version == FLEET_SCHEMA_VERSION
+    assert default_a.aggregates == default_b.aggregates
+    assert default_a.aggregates is not default_b.aggregates
+
+    for instance, attr in (
+        (target, "slug"),
+        (alert, "title"),
+        (summary, "status"),
+        (aggregates, "total_factories"),
+        (overview, "coder_url"),
+    ):
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(instance, attr, "mutated")

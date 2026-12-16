@@ -3,16 +3,40 @@
 from __future__ import annotations
 
 import datetime as dt
+import re
 from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
 from typing import Any
 
 SNAPSHOT_SCHEMA_VERSION = "factory-dashboard.snapshot.v1"
+FLEET_SCHEMA_VERSION = "factory-dashboard.fleet.v1"
+
+WORKSPACE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+_CODER_BASE_PATH_RE = re.compile(
+    r"^/@([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+?)(?:\.[A-Za-z0-9._-]+)?/apps/[^/?#]+/?$"
+)
 
 
 def utc_now() -> str:
     """Return the current UTC timestamp in ISO-8601 Zulu format."""
     return dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def validate_workspace_slug(slug: str) -> str:
+    """Validate a workspace slug against ``^[a-z0-9][a-z0-9-]{0,63}$``."""
+    if not isinstance(slug, str) or WORKSPACE_SLUG_RE.fullmatch(slug) is None:
+        raise ValueError(f"invalid workspace slug: {slug!r}")
+    return slug
+
+
+def parse_coder_base_path(base_path: str) -> tuple[str, str]:
+    """Extract ``(owner, workspace_name)`` from a Coder app subpath, or ``("", "")``."""
+    if not isinstance(base_path, str):
+        return ("", "")
+    match = _CODER_BASE_PATH_RE.fullmatch(base_path)
+    if match is None:
+        return ("", "")
+    return (match.group(1), match.group(2))
 
 
 def to_plain(obj: Any) -> Any:
@@ -65,6 +89,15 @@ class DashboardConfig(_Serializable):
     sse_poll_interval_s: float = 1.0
     max_sse_clients: int = 16
     advisory_status_contexts: tuple[str, ...] = ("vercel",)
+    fleet_mode: bool = False
+    coder_url: str = ""
+    coder_token_file: Path | None = None
+    coder_workspace_query: str = ""
+    coder_app_slug: str = "factory-dashboard"
+    fleet_targets_file: Path | None = None
+    fleet_cache_ttl_s: float = 8.0
+    fleet_request_timeout_s: float = 5.0
+    fleet_max_workers: int = 8
 
 
 @dataclass(frozen=True)
@@ -332,3 +365,110 @@ class FleetSnapshot(_Serializable):
     beads: BeadsBacklog = field(default_factory=BeadsBacklog)
     budget: BudgetSnapshot = field(default_factory=BudgetSnapshot)
     telemetry: SystemTelemetry = field(default_factory=SystemTelemetry)
+
+
+# --- Phase 2: Always-On Fleet Mode DTOs ---
+@dataclass(frozen=True)
+class FleetTarget(_Serializable):
+    slug: str
+    owner: str = ""
+    workspace_name: str = ""
+    workspace_id: str = ""
+    agent_name: str = "main"
+    status: str = "running"
+    app_url: str = ""
+    api_base_url: str = ""
+    repo_slug: str = ""
+    source: str = "coder"
+
+
+@dataclass(frozen=True)
+class FleetBlockerAlert(_Serializable):
+    workspace_slug: str
+    repo_slug: str
+    pr_number: int
+    bead_id: str
+    title: str
+    pr_url: str = ""
+    app_url: str = ""
+    has_external_blocker: bool = False
+    has_needs_owner: bool = False
+    mergify_state: str = "none"
+    ci_state: str = "none"
+    updated_at: str = ""
+
+
+@dataclass(frozen=True)
+class FleetWorkspaceSummary(_Serializable):
+    slug: str
+    owner: str = ""
+    workspace_name: str = ""
+    workspace_id: str = ""
+    repo_slug: str = ""
+    app_url: str = ""
+    source: str = "coder"
+    reachable: bool = False
+    status: str = "unavailable"
+    drain_state: str = "missing"
+    stale: bool = False
+    paused: bool = False
+    active_builders: int = 0
+    workers_configured: int = 0
+    open_prs: int = 0
+    blocker_prs: int = 0
+    beads_ready: int = 0
+    beads_factory_ready: int = 0
+    beads_in_progress: int = 0
+    beads_blocked: int = 0
+    beads_closed: int = 0
+    beads_total: int = 0
+    beads_merged_session: int = 0
+    spend_usd: float | None = None
+    max_budget_usd: float | None = None
+    remaining_usd: float | None = None
+    utilization_pct: float | None = None
+    key_alias: str = ""
+    cpu_pct: float | None = None
+    mem_used_mb: float | None = None
+    mem_limit_mb: float | None = None
+    mem_avail_mb: float | None = None
+    mem_pct: float | None = None
+    swap_used_mb: float | None = None
+    swap_limit_mb: float | None = None
+    swap_pct: float | None = None
+    memory_pressure: bool = False
+    generated_utc: str = ""
+    checked_utc: str = ""
+    error: str = ""  # MUST NEVER contain CODER_API_TOKEN or LITELLM_API_KEY
+
+
+@dataclass(frozen=True)
+class FleetAggregateMetrics(_Serializable):
+    total_factories: int = 0
+    running_factories: int = 0
+    paused_factories: int = 0
+    stopped_factories: int = 0
+    unavailable_factories: int = 0
+    total_active_builders: int = 0
+    total_open_prs: int = 0
+    total_blocker_alerts: int = 0
+    total_beads_factory_ready: int = 0
+    total_beads_in_progress: int = 0
+    total_beads_blocked: int = 0
+    combined_spend_usd: float = 0.0
+    combined_max_budget_usd: float | None = None
+    combined_remaining_usd: float | None = None
+    combined_utilization_pct: float | None = None
+    hotspots: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class FleetOverviewSnapshot(_Serializable):
+    schema_version: str = FLEET_SCHEMA_VERSION
+    generated_utc: str = ""
+    coder_url: str = ""
+    discovery_source: str = "none"
+    discovery_error: str = ""
+    aggregates: FleetAggregateMetrics = field(default_factory=FleetAggregateMetrics)
+    alerts: tuple[FleetBlockerAlert, ...] = ()
+    workspaces: tuple[FleetWorkspaceSummary, ...] = ()
