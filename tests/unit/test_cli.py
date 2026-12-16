@@ -214,8 +214,29 @@ def test_main_install(
     assert expected.exists()
 
 
+def test_main_install_reports_failed_reload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cli.Path, "home", classmethod(lambda _c: tmp_path))
+    systemctl = tmp_path / "systemctl"
+    systemctl.write_text("#!/bin/sh\nexit 1\n")
+    systemctl.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    target = tmp_path / ".config/systemd/user/factory-dashboard.service"
+    target.parent.mkdir(parents=True)
+    target.write_text("previous unit\n")
+
+    assert cli.main(["--install-systemd"], env={}) == 1
+    result = capsys.readouterr()
+    assert result.out == ""
+    assert f"Unit written to {target}" in result.err
+    assert "systemctl --user daemon-reload failed" in result.err
+    assert "exit status 1" in result.err
+    assert "ExecStart=" in target.read_text()
+
+
 @pytest.mark.parametrize("cli_override", [False, True])
-def test_installed_unit_preserves_security_policy(
+def test_installed_unit_preserves_security_policy_and_runtime_config(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -231,7 +252,28 @@ def test_installed_unit_preserves_security_policy(
         "FACTORY_DASHBOARD_SUPERVISOR_TOML": str(supervisor),
         "GC_EXTERNAL_ACCESS_URL": "https://coder.example/proxy?token=private",
     }
-    flags = ["--base-path", "/proxy"]
+    flags = [
+        "--base-path",
+        "/proxy",
+        "--state-dir",
+        "state",
+        "--repo-dir",
+        "repo",
+        "--beads-dir",
+        "beads",
+        "--branch-prefix",
+        "team/releases",
+        "--pr-cache-ttl-s",
+        "1.5",
+        "--beads-cache-ttl-s",
+        "2.5",
+        "--budget-cache-ttl-s",
+        "3.5",
+        "--sse-poll-interval-s",
+        "0.25",
+        "--max-sse-clients",
+        "2",
+    ]
     if cli_override:
         flags += [
             "--allowed-hosts",
@@ -243,8 +285,8 @@ def test_installed_unit_preserves_security_policy(
         env["FACTORY_DASHBOARD_SUPERVISOR_TOML"] = "other.toml"
 
     assert cli.main([*flags, "--dry-run"], env=env) == 0
-    direct = json.loads(capsys.readouterr().out)["security_policy"]
-    assert direct == {
+    direct = json.loads(capsys.readouterr().out)
+    assert direct["security_policy"] == {
         "allowed_hosts": ["coder.example", "dash.example", "second.example", "supervisor.example"],
         "configured_base_path": "/proxy",
     }
@@ -260,8 +302,19 @@ def test_installed_unit_preserves_security_policy(
     service_cwd.mkdir()
     monkeypatch.chdir(service_cwd)
     assert cli.main([*argv[3:], "--dry-run"], env={}) == 0
-    installed = json.loads(capsys.readouterr().out)["security_policy"]
-    assert installed == direct
+    installed = json.loads(capsys.readouterr().out)
+    assert installed["security_policy"] == direct["security_policy"]
+    for name in ("state_dir", "repo_dir", "beads_dir", "supervisor_toml"):
+        assert installed["config"][name] == str(tmp_path / direct["config"][name])
+    for name in (
+        "branch_prefix",
+        "pr_cache_ttl_s",
+        "beads_cache_ttl_s",
+        "budget_cache_ttl_s",
+        "sse_poll_interval_s",
+        "max_sse_clients",
+    ):
+        assert installed["config"][name] == direct["config"][name]
 
 
 def test_main_install_bad_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

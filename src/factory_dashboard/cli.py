@@ -22,6 +22,18 @@ from factory_dashboard.security import build_security_policy, parse_external_acc
 from factory_dashboard.server import create_server
 
 DEFAULT_UNIT_NAME = "factory-dashboard.service"
+_RUNTIME_CONFIG_FIELDS = (
+    "branch_prefix",
+    "pr_cache_ttl_s",
+    "beads_cache_ttl_s",
+    "budget_cache_ttl_s",
+    "sse_poll_interval_s",
+    "max_sse_clients",
+)
+
+
+class SystemdReloadError(RuntimeError):
+    """The unit was written and daemon-reload failed."""
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -83,7 +95,6 @@ def resolve_config(
         repo_dir=Path(_pick(args.repo_dir, env, "FACTORY_DASHBOARD_REPO_DIR", base.repo_dir)),
         repo_slug=_pick(args.repo_slug, env, "FACTORY_DASHBOARD_REPO_SLUG", base.repo_slug),
         beads_dir=Path(beads) if beads else None,
-        branch_prefix=args.branch_prefix,
         supervisor_toml=Path(
             _pick(
                 args.supervisor_toml,
@@ -102,15 +113,7 @@ def resolve_config(
         workspace_owner=env.get("CODER_WORKSPACE_OWNER_NAME", ""),
     )
     overrides = {
-        name: value
-        for name in (
-            "pr_cache_ttl_s",
-            "beads_cache_ttl_s",
-            "budget_cache_ttl_s",
-            "sse_poll_interval_s",
-            "max_sse_clients",
-        )
-        if (value := getattr(args, name)) is not None
+        name: value for name in _RUNTIME_CONFIG_FIELDS if (value := getattr(args, name)) is not None
     }
     return replace(config, **overrides)
 
@@ -162,6 +165,9 @@ def render_systemd_unit(config: DashboardConfig, *, python_executable: str | Non
         str(config.supervisor_toml.absolute()),
         f"--allowed-hosts={','.join(allowed_hosts)}",
     ]
+    argv.extend(
+        f"--{name.replace('_', '-')}={getattr(config, name)}" for name in _RUNTIME_CONFIG_FIELDS
+    )
     exec_start = " ".join(_quote(a) for a in argv)
     return (
         "[Unit]\n"
@@ -213,7 +219,12 @@ def install_systemd_unit(
         Path(tmp_name).unlink(missing_ok=True)
         raise
     if shutil.which("systemctl"):
-        (runner or subprocess.run)(["systemctl", "--user", "daemon-reload"], check=False)
+        try:
+            (runner or subprocess.run)(["systemctl", "--user", "daemon-reload"], check=True)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            raise SystemdReloadError(
+                f"Unit written to {target}. systemctl --user daemon-reload failed ({exc})."
+            ) from exc
     return target
 
 
@@ -240,6 +251,9 @@ def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = N
             path = install_systemd_unit(config, unit_name=args.systemd_unit_name)
         except ValueError as exc:
             parser.error(str(exc))
+        except SystemdReloadError as exc:
+            print(exc, file=sys.stderr)
+            return 1
         print(path)
         return 0
 
