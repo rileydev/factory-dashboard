@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "verdict": "PASS",
+  "deterministic_ok": true,
+  "vlm_verdict": "PASS",
+  "model": "gpt-6.2-astra",
+  "bead_id": "fd-6az",
+  "ts_utc": "2026-12-16T18:56:14Z",
+  "totals": {
+    "captures": 4,
+    "console_errors": 0,
+    "page_errors": 0,
+    "axe_blocking": 0,
+    "axe_warnings": 0
+  },
+  "captures": [
+    {
+      "index": 1,
+      "route": "/",
+      "viewport": "1440x900",
+      "label": "Desktop",
+      "file": "desktop.png",
+      "sha256": "a1f3d81941f3a234253bf12d64ec333186f97dcd69603fff31ef9d72e9edfb13",
+      "size_bytes": 265071,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    },
+    {
+      "index": 2,
+      "route": "/",
+      "viewport": "390x844",
+      "label": "Mobile",
+      "file": "mobile.png",
+      "sha256": "d2d64a56a69ff109e0a34a8b42c2588218ae3d2e09a317a12df040f85787ce61",
+      "size_bytes": 309938,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    },
+    {
+      "index": 3,
+      "route": "/fleet",
+      "viewport": "1440x900",
+      "label": "Fleet Desktop",
+      "file": "fleet-desktop.png",
+      "sha256": "3ace1ab3c7095901f066fa69b9e8e4969c4c199f9394bc8798228126cdcfd47d",
+      "size_bytes": 95406,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    },
+    {
+      "index": 4,
+      "route": "/fleet",
+      "viewport": "390x844",
+      "label": "Fleet Mobile",
+      "file": "fleet-mobile.png",
+      "sha256": "818f60d252fb8adbd392d272d4e01e6d06c1ab296a00d0430495f137c382e64f",
+      "size_bytes": 118163,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    }
+  ],
+  "defects": [],
+  "summary": "Both routes render without visible errors, clipping, or overlapping controls. The grouped Tasks table reflows into labeled cards on mobile, and the disk telemetry, history plots, analytics tabs, bar chart, and CSV link remain visible at both widths.",
+  "summary_md": "### Visual Judge Verdict: **PASS**\n- **Deterministic:** `PASS` | **VLM (`gpt-6.2-astra`):** `PASS` | **Captures:** `4` (console: `0`, page: `0`, axe-blocking: `0`, axe-warnings: `0`)\n- **Summary:** Both routes render without visible errors, clipping, or overlapping controls. The grouped Tasks table reflows into labeled cards on mobile, and the disk telemetry, history plots, analytics tabs, bar chart, and CSV link remain visible at both widths."
+}
