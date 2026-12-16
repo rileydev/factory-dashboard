@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "verdict": "PASS",
+  "deterministic_ok": true,
+  "vlm_verdict": "PASS",
+  "model": "gpt-6.2-astra",
+  "bead_id": "fd-ak8",
+  "ts_utc": "2026-12-16T23:22:48Z",
+  "totals": {
+    "captures": 4,
+    "console_errors": 0,
+    "page_errors": 0,
+    "axe_blocking": 0,
+    "axe_warnings": 0
+  },
+  "captures": [
+    {
+      "index": 1,
+      "route": "/",
+      "viewport": "1440x900",
+      "label": "Desktop",
+      "file": "desktop.png",
+      "sha256": "a824b6be56b02583320b4475516e865283d9e40512b350f4c51286f0dbcfb05f",
+      "size_bytes": 286471,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    },
+    {
+      "index": 2,
+      "route": "/",
+      "viewport": "390x844",
+      "label": "Mobile",
+      "file": "mobile.png",
+      "sha256": "30c547d72d6bdc55c3b80882eb7051362eb70af2ac981ffd70d78d20a479c497",
+      "size_bytes": 330140,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    },
+    {
+      "index": 3,
+      "route": "/fleet",
+      "viewport": "1440x900",
+      "label": "Fleet Desktop",
+      "file": "fleet-desktop.png",
+      "sha256": "162ea8d7588368b1332d8465508f38ae95d9978eef70ea6b4bb6477c4e6790ed",
+      "size_bytes": 134395,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    },
+    {
+      "index": 4,
+      "route": "/fleet",
+      "viewport": "390x844",
+      "label": "Fleet Mobile",
+      "file": "fleet-mobile.png",
+      "sha256": "23f699575161c3d2602d2deafabed86ab5a7636deda9556aefd9dcdf1aa0d98e",
+      "size_bytes": 164108,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    }
+  ],
+  "defects": [],
+  "summary": "Both dashboards render cleanly at desktop and mobile widths, with readable content and no visible clipping, overlap, or error states. The Outcomes controls are visible, but the scorecard and tabs are not open in these captures and remain visually unverified.",
+  "summary_md": "### Visual Judge Verdict: **PASS**\n- **Deterministic:** `PASS` | **VLM (`gpt-6.2-astra`):** `PASS` | **Captures:** `4` (console: `0`, page: `0`, axe-blocking: `0`, axe-warnings: `0`)\n- **Summary:** Both dashboards render cleanly at desktop and mobile widths, with readable content and no visible clipping, overlap, or error states. The Outcomes controls are visible, but the scorecard and tabs are not open in these captures and remain visually unverified."
+}
