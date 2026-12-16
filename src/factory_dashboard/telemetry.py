@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import json
 import math
 import os
@@ -44,11 +45,8 @@ _GB = 1024.0**3
 DEFAULT_DISK_PATHS: tuple[str, ...] = ("/", "/home")
 
 
-def scrub_secret(text: str, secret: str) -> str:
-    """Redact raw, URL-encoded, and Python-escaped occurrences of ``secret``."""
-    if not secret:
-        return text
-
+@functools.lru_cache(maxsize=64)
+def _secret_pattern(secret: str) -> re.Pattern[str]:
     escaped = {repr(secret)[1:-1], repr(secret.encode("utf-8", "surrogatepass"))[2:-1]}
     if all(ord(char) <= 0xFF for char in secret):
         escaped.add(repr(secret.encode("latin-1"))[2:-1])
@@ -66,7 +64,14 @@ def scrub_secret(text: str, secret: str) -> str:
 
     patterns = [re.escape(value) for value in sorted(escaped, key=len, reverse=True)]
     patterns.append("".join(parts))
-    return re.sub("|".join(patterns), REDACTED, text)
+    return re.compile("|".join(patterns))
+
+
+def scrub_secret(text: str, secret: str) -> str:
+    """Redact raw, URL-encoded, and Python-escaped occurrences of ``secret``."""
+    if not secret or not text:
+        return text
+    return _secret_pattern(secret).sub(REDACTED, text)
 
 
 # --------------------------------------------------------------------------- Beads

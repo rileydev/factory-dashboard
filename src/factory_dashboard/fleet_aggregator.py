@@ -21,11 +21,20 @@ from urllib.parse import urlsplit
 
 from factory_dashboard.models import (
     FLEET_SCHEMA_VERSION,
+    EpicCostRollup,
     FleetAggregateMetrics,
+    FleetAnalyticsSnapshot,
     FleetBlockerAlert,
     FleetOverviewSnapshot,
+    FleetPRPreview,
     FleetTarget,
+    FleetWorkerPreview,
     FleetWorkspaceSummary,
+    HostTelemetrySnapshot,
+    ProjectCostRollup,
+    TaskAttemptSummary,
+    TaskCostRollup,
+    TimeBucketMetrics,
     utc_now,
 )
 from factory_dashboard.telemetry import scrub_secret
@@ -39,7 +48,18 @@ _IDLE_WORKER_STATES = frozenset({"", "idle", "idle_waiting", "stopped"})
 _RUNNING_STATUSES = frozenset({"running", "idle"})
 _DEADLINE_MESSAGE = "snapshot request deadline exceeded"
 
-type _PollResult = tuple[FleetWorkspaceSummary, tuple[FleetBlockerAlert, ...]]
+MAX_WORKER_PREVIEWS = 8
+MAX_PR_PREVIEWS = 10
+MAX_ANALYTICS_RUNS_PER_TASK = 20
+MAX_ANALYTICS_BUCKETS = 400
+_TEXT_CAP = 200
+_ID_CAP = 80
+_HOST_ERROR_CAP = 240
+
+type _Scrub = Callable[[str], str]
+type _PollResult = tuple[
+    FleetWorkspaceSummary, tuple[FleetBlockerAlert, ...], FleetAnalyticsSnapshot | None
+]
 
 
 def is_memory_pressure(
@@ -98,10 +118,274 @@ def _derive_status(drain: dict[str, Any]) -> str:
     return "idle"
 
 
+def _clean(value: Any, limit: int, scrub: _Scrub | None) -> str:
+    """Scrub secrets first, then length-cap, so a secret is never partially cut."""
+    text = _str(value)
+    if scrub is not None:
+        text = scrub(text)
+    return text[:limit]
+
+
+def _float(value: Any, default: float = 0.0) -> float:
+    number = _num(value)
+    return default if number is None else number
+
+
+def _extract_disk(tel: dict[str, Any]) -> tuple[float | None, float | None, bool]:
+    """Return ``(disk_used_pct, disk_free_gb, disk_pressure)`` from workspace telemetry."""
+    mounts = [d for d in _list(tel.get("disks")) if isinstance(d, dict)]
+    used = [v for d in mounts if (v := _num(d.get("used_pct"))) is not None]
+    free = [v for d in mounts if (v := _num(d.get("free_gb"))) is not None]
+    pressure = bool(tel.get("disk_pressure")) or any(bool(d.get("low_disk")) for d in mounts)
+    return (max(used) if used else None, min(free) if free else None, pressure)
+
+
+def _worker_previews(workers: Sequence[dict[str, Any]], scrub: _Scrub | None):
+    out = []
+    for w in workers:
+        if _str(w.get("state")) in _IDLE_WORKER_STATES:
+            continue
+        out.append(
+            FleetWorkerPreview(
+                slot=_clean(w.get("worker_id"), _ID_CAP, scrub),
+                bead_id=_clean(w.get("bead_id"), _ID_CAP, scrub),
+                lane=_clean(w.get("lane"), _ID_CAP, scrub),
+                state=_clean(w.get("state"), _ID_CAP, scrub),
+                elapsed_s=_num(w.get("elapsed_s")),
+            )
+        )
+        if len(out) >= MAX_WORKER_PREVIEWS:
+            break
+    return tuple(out)
+
+
+def _pr_previews(prs: Sequence[dict[str, Any]], scrub: _Scrub | None):
+    return tuple(
+        FleetPRPreview(
+            number=_int(pr.get("number")),
+            title=_clean(pr.get("title"), _TEXT_CAP, scrub),
+            bead_id=_clean(pr.get("bead_id"), _ID_CAP, scrub),
+            is_draft=bool(pr.get("is_draft")),
+            ci_status=_clean(pr.get("ci_state"), _ID_CAP, scrub),
+            has_blocker=bool(pr.get("has_external_blocker") or pr.get("has_needs_owner")),
+            url=_clean(pr.get("url"), _TEXT_CAP, scrub),
+        )
+        for pr in prs[:MAX_PR_PREVIEWS]
+    )
+
+
+def _bucket(d: dict[str, Any], scrub: _Scrub | None) -> TimeBucketMetrics:
+    return TimeBucketMetrics(
+        bucket=_clean(d.get("bucket"), _ID_CAP, scrub),
+        runs=_int(d.get("runs")),
+        merged_runs=_int(d.get("merged_runs")),
+        wall_s=_float(d.get("wall_s")),
+        raw_cost_usd=_float(d.get("raw_cost_usd")),
+        attributed_cost_usd=_float(d.get("attributed_cost_usd")),
+    )
+
+
+def _buckets(value: Any, scrub: _Scrub | None) -> tuple[TimeBucketMetrics, ...]:
+    items = [d for d in _list(value) if isinstance(d, dict)][:MAX_ANALYTICS_BUCKETS]
+    return tuple(b for b in (_bucket(d, scrub) for d in items) if b.bucket)
+
+
+def _task(d: dict[str, Any], slug: str, scrub: _Scrub | None) -> TaskCostRollup:
+    runs = tuple(
+        TaskAttemptSummary(
+            ts_utc=_clean(r.get("ts_utc"), _ID_CAP, scrub),
+            outcome=_clean(r.get("outcome"), _ID_CAP, scrub),
+            status=_clean(r.get("status"), _ID_CAP, scrub),
+            lane=_clean(r.get("lane"), _ID_CAP, scrub),
+            wall_s=_float(r.get("wall_s")),
+            raw_cost_usd=_float(r.get("raw_cost_usd")),
+            attributed_cost_usd=_float(r.get("attributed_cost_usd")),
+            is_resume=bool(r.get("is_resume")),
+            pr_url=_clean(r.get("pr_url"), _TEXT_CAP, scrub),
+            merge_sha=_clean(r.get("merge_sha"), _ID_CAP, scrub),
+            failure_reason=_clean(r.get("failure_reason"), _TEXT_CAP, scrub),
+        )
+        for r in [x for x in _list(d.get("runs")) if isinstance(x, dict)][
+            :MAX_ANALYTICS_RUNS_PER_TASK
+        ]
+    )
+    return TaskCostRollup(
+        bead_id=_clean(d.get("bead_id"), _ID_CAP, scrub),
+        title=_clean(d.get("title"), _TEXT_CAP, scrub),
+        live_status=_clean(d.get("live_status"), _ID_CAP, scrub),
+        epic_id=_clean(d.get("epic_id"), _ID_CAP, scrub),
+        epic_title=_clean(d.get("epic_title"), _TEXT_CAP, scrub),
+        lane=_clean(d.get("lane"), _ID_CAP, scrub),
+        attempts=_int(d.get("attempts")),
+        merged=bool(d.get("merged")),
+        first_try_merged=bool(d.get("first_try_merged")),
+        total_wall_s=_float(d.get("total_wall_s")),
+        raw_cost_usd=_float(d.get("raw_cost_usd")),
+        attributed_cost_usd=_float(d.get("attributed_cost_usd")),
+        pr_url=_clean(d.get("pr_url"), _TEXT_CAP, scrub),
+        merge_sha=_clean(d.get("merge_sha"), _ID_CAP, scrub),
+        first_ts_utc=_clean(d.get("first_ts_utc"), _ID_CAP, scrub),
+        last_ts_utc=_clean(d.get("last_ts_utc"), _ID_CAP, scrub),
+        runs=runs,
+        project_slug=slug,
+    )
+
+
+def _epic(d: dict[str, Any], slug: str, scrub: _Scrub | None) -> EpicCostRollup:
+    return EpicCostRollup(
+        epic_id=_clean(d.get("epic_id"), _ID_CAP, scrub),
+        title=_clean(d.get("title"), _TEXT_CAP, scrub),
+        status=_clean(d.get("status"), _ID_CAP, scrub),
+        total_tasks=_int(d.get("total_tasks")),
+        merged_tasks=_int(d.get("merged_tasks")),
+        total_attempts=_int(d.get("total_attempts")),
+        total_wall_s=_float(d.get("total_wall_s")),
+        raw_cost_usd=_float(d.get("raw_cost_usd")),
+        attributed_cost_usd=_float(d.get("attributed_cost_usd")),
+        cost_per_merged_task_usd=_num(d.get("cost_per_merged_task_usd")),
+        project_slug=slug,
+    )
+
+
+def _cost_per_merged(cost: float, merged: int) -> float | None:
+    return _num(round(cost / merged, 6)) if merged > 0 else None
+
+
+def parse_workspace_analytics(
+    target: FleetTarget,
+    payload: dict[str, Any],
+    *,
+    repo_slug: str = "",
+    scrub: _Scrub | None = None,
+) -> FleetAnalyticsSnapshot:
+    """Build a single-workspace ``FleetAnalyticsSnapshot`` from a snapshot payload.
+
+    Uses ``payload["analytics"]`` when available; v0.2.0 workspaces fall back to
+    ``drain.metrics`` and ``budget.spend_usd`` for a project-level rollup only.
+    """
+    payload = _dict(payload)
+    slug = scrub(target.slug) if scrub is not None else target.slug
+    repo_slug = scrub(repo_slug) if scrub is not None else repo_slug
+    spend = _num(_dict(payload.get("budget")).get("spend_usd"))
+    analytics = _dict(payload.get("analytics"))
+    if analytics.get("available"):
+        tasks = tuple(
+            _task(row, slug, scrub)
+            for row in _list(analytics.get("tasks"))
+            if isinstance(row, dict)
+        )
+        epics = tuple(
+            _epic(row, slug, scrub)
+            for row in _list(analytics.get("epics"))
+            if isinstance(row, dict)
+        )
+        merged = sum(1 for task in tasks if task.merged)
+        attributed = _float(analytics.get("total_attributed_cost_usd"))
+        project = ProjectCostRollup(
+            slug=slug,
+            repo_slug=repo_slug,
+            total_tasks=len(tasks),
+            merged_tasks=merged,
+            total_wall_s=_float(analytics.get("total_wall_s")),
+            raw_cost_usd=_float(analytics.get("total_raw_cost_usd")),
+            attributed_cost_usd=attributed,
+            litellm_spend_usd=spend,
+            cost_per_merged_task_usd=_cost_per_merged(attributed, merged),
+        )
+        return FleetAnalyticsSnapshot(
+            generated_utc=_clean(analytics.get("generated_utc"), _ID_CAP, scrub),
+            projects=(project,),
+            tasks=tasks,
+            epics=epics,
+            hourly=_buckets(analytics.get("hourly"), scrub),
+            daily=_buckets(analytics.get("daily"), scrub),
+            monthly=_buckets(analytics.get("monthly"), scrub),
+        )
+
+    metrics = _dict(_dict(payload.get("drain")).get("metrics"))
+    cost = _float(metrics.get("total_cost_usd"))
+    merged = _int(metrics.get("merged_count"))
+    project = ProjectCostRollup(
+        slug=slug,
+        repo_slug=repo_slug,
+        total_tasks=_int(metrics.get("total_runs")),
+        merged_tasks=merged,
+        raw_cost_usd=cost,
+        attributed_cost_usd=cost,
+        litellm_spend_usd=spend,
+        cost_per_merged_task_usd=_cost_per_merged(cost, merged),
+    )
+    return FleetAnalyticsSnapshot(projects=(project,))
+
+
+def _merge_buckets(
+    groups: Sequence[tuple[TimeBucketMetrics, ...]],
+) -> tuple[TimeBucketMetrics, ...]:
+    merged: dict[str, TimeBucketMetrics] = {}
+    for group in groups:
+        for b in group:
+            cur = merged.get(b.bucket)
+            if cur is None:
+                merged[b.bucket] = b
+                continue
+            merged[b.bucket] = TimeBucketMetrics(
+                bucket=b.bucket,
+                runs=cur.runs + b.runs,
+                merged_runs=cur.merged_runs + b.merged_runs,
+                wall_s=_float(cur.wall_s + b.wall_s),
+                raw_cost_usd=_float(cur.raw_cost_usd + b.raw_cost_usd),
+                attributed_cost_usd=_float(cur.attributed_cost_usd + b.attributed_cost_usd),
+            )
+    return tuple(merged[k] for k in sorted(merged))
+
+
+def aggregate_analytics(
+    parts: Sequence[FleetAnalyticsSnapshot], *, generated_utc: str | None = None
+) -> FleetAnalyticsSnapshot:
+    """Combine per-workspace analytics into one fleet-wide rollup."""
+    return FleetAnalyticsSnapshot(
+        generated_utc=generated_utc if generated_utc is not None else utc_now(),
+        projects=tuple(sorted((p for a in parts for p in a.projects), key=lambda p: p.slug)),
+        tasks=tuple(
+            sorted(
+                (t for a in parts for t in a.tasks),
+                key=lambda t: (-t.attributed_cost_usd, t.project_slug, t.bead_id),
+            )
+        ),
+        epics=tuple(
+            sorted(
+                (e for a in parts for e in a.epics),
+                key=lambda e: (-e.attributed_cost_usd, e.project_slug, e.epic_id),
+            )
+        ),
+        hourly=_merge_buckets([a.hourly for a in parts]),
+        daily=_merge_buckets([a.daily for a in parts]),
+        monthly=_merge_buckets([a.monthly for a in parts]),
+    )
+
+
 def parse_workspace_snapshot(
-    target: FleetTarget, payload: dict[str, Any], *, checked_utc: str
+    target: FleetTarget,
+    payload: dict[str, Any],
+    *,
+    checked_utc: str,
+    scrub: _Scrub | None = None,
 ) -> tuple[FleetWorkspaceSummary, tuple[FleetBlockerAlert, ...]]:
     """Convert a ``factory-dashboard.snapshot.v1`` payload to a summary and alerts."""
+    summary, alerts, _analytics = _parse_snapshot_full(
+        target, payload, checked_utc=checked_utc, scrub=scrub
+    )
+    return summary, alerts
+
+
+def _parse_snapshot_full(
+    target: FleetTarget,
+    payload: dict[str, Any],
+    *,
+    checked_utc: str,
+    scrub: _Scrub | None = None,
+) -> tuple[FleetWorkspaceSummary, tuple[FleetBlockerAlert, ...], FleetAnalyticsSnapshot]:
+    """Parse once, returning the summary, alerts, and analytics snapshot."""
     payload = _dict(payload)
     workspace = _dict(payload.get("workspace"))
     drain = _dict(payload.get("drain"))
@@ -143,10 +427,32 @@ def parse_workspace_snapshot(
             )
         )
 
+    blocker_count = len(alerts)
     mem_pct = _num(tel.get("mem_pct"))
     swap_pct = _num(tel.get("swap_pct"))
     mem_avail = _num(tel.get("mem_avail_mb"))
     status = _derive_status(drain)
+    disk_used_pct, disk_free_gb, disk_pressure = _extract_disk(tel)
+    analytics = parse_workspace_analytics(target, payload, repo_slug=repo_slug, scrub=scrub)
+    project = analytics.projects[0]
+    disk_alerts: list[FleetBlockerAlert] = []
+    if disk_pressure:
+        detail = []
+        if disk_used_pct is not None:
+            detail.append(f"{disk_used_pct:.1f}% used")
+        if disk_free_gb is not None:
+            detail.append(f"{disk_free_gb:.1f} GB free")
+        disk_alerts.append(
+            FleetBlockerAlert(
+                workspace_slug=target.slug,
+                repo_slug=repo_slug,
+                pr_number=0,
+                bead_id="",
+                title="Low disk space" + (f" ({', '.join(detail)})" if detail else ""),
+                app_url=target.app_url,
+                updated_at=checked_utc,
+            )
+        )
 
     summary = FleetWorkspaceSummary(
         slug=target.slug,
@@ -164,7 +470,7 @@ def parse_workspace_snapshot(
         active_builders=active,
         workers_configured=_int(drain.get("workers_configured")),
         open_prs=len(pr_items),
-        blocker_prs=len(alerts),
+        blocker_prs=blocker_count,
         beads_ready=_int(beads.get("ready")),
         beads_factory_ready=_int(beads.get("factory_ready")),
         beads_in_progress=_int(beads.get("in_progress")),
@@ -188,12 +494,21 @@ def parse_workspace_snapshot(
         memory_pressure=is_memory_pressure(mem_pct, swap_pct, mem_avail),
         generated_utc=_str(payload.get("generated_utc")),
         checked_utc=checked_utc,
+        disk_used_pct=disk_used_pct,
+        disk_free_gb=disk_free_gb,
+        disk_pressure=disk_pressure,
+        active_worker_details=_worker_previews(workers, scrub),
+        open_pr_details=_pr_previews(pr_items, scrub),
+        total_attributed_cost_usd=project.attributed_cost_usd,
+        total_wall_s=project.total_wall_s,
+        tasks_merged=project.merged_tasks,
+        cost_per_merged_task_usd=project.cost_per_merged_task_usd,
     )
-    return summary, tuple(alerts)
+    return summary, tuple(alerts) + tuple(disk_alerts), analytics
 
 
 def _pressure_key(s: FleetWorkspaceSummary) -> tuple[float, str]:
-    return (-max(s.mem_pct or 0.0, s.swap_pct or 0.0), s.slug)
+    return (-max(s.mem_pct or 0.0, s.swap_pct or 0.0, s.disk_used_pct or 0.0), s.slug)
 
 
 def aggregate_fleet(
@@ -204,6 +519,8 @@ def aggregate_fleet(
     discovery_source: str = "none",
     discovery_error: str = "",
     generated_utc: str | None = None,
+    host: HostTelemetrySnapshot | None = None,
+    analytics: FleetAnalyticsSnapshot | None = None,
 ) -> FleetOverviewSnapshot:
     """Combine per-workspace summaries into a fleet overview."""
     running = paused = stopped = unavailable = 0
@@ -254,7 +571,10 @@ def aggregate_fleet(
         utilization = _num(round(combined_spend / combined_max * 100.0, 2))
 
     hotspots = tuple(
-        s.slug for s in sorted((s for s in summaries if s.memory_pressure), key=_pressure_key)
+        s.slug
+        for s in sorted(
+            (s for s in summaries if s.memory_pressure or s.disk_pressure), key=_pressure_key
+        )
     )
     sorted_alerts = tuple(
         sorted(
@@ -275,7 +595,9 @@ def aggregate_fleet(
         unavailable_factories=unavailable,
         total_active_builders=sum(s.active_builders for s in summaries),
         total_open_prs=sum(s.open_prs for s in summaries),
-        total_blocker_alerts=len(sorted_alerts),
+        total_blocker_alerts=sum(
+            1 for a in sorted_alerts if a.has_external_blocker or a.has_needs_owner
+        ),
         total_beads_factory_ready=sum(s.beads_factory_ready for s in summaries),
         total_beads_in_progress=sum(s.beads_in_progress for s in summaries),
         total_beads_blocked=sum(s.beads_blocked for s in summaries),
@@ -295,6 +617,8 @@ def aggregate_fleet(
         aggregates=metrics,
         alerts=sorted_alerts,
         workspaces=tuple(sorted(summaries, key=lambda s: s.slug)),
+        host=host,
+        analytics=analytics,
     )
 
 
@@ -400,7 +724,9 @@ class FleetAggregator:
         max_workers: int = 8,
         opener: Callable[..., Any] | None = None,
         clock: Callable[[], float] | None = None,
+        host_sampler: Callable[[], HostTelemetrySnapshot] | None = None,
     ) -> None:
+        self._host_sampler = host_sampler
         self._targets_provider = targets_provider
         self._coder_url = coder_url
         self._token_provider = token_provider
@@ -419,9 +745,19 @@ class FleetAggregator:
         self._cached_at = 0.0
 
     def _scrub(self, text: str, token: str) -> str:
-        text = scrub_secret(text, token)
-        litellm = os.environ.get("LITELLM_API_KEY", "")
-        return scrub_secret(text, litellm)
+        secrets = dict.fromkeys(
+            (
+                token,
+                os.environ.get("CODER_API_TOKEN", "").strip(" "),
+                os.environ.get("LITELLM_API_KEY", ""),
+                os.environ.get("GITHUB_TOKEN", ""),
+                os.environ.get("GH_TOKEN", ""),
+            )
+        )
+        # Redact a longer credential before one it contains.
+        for secret in sorted(secrets, key=len, reverse=True):
+            text = scrub_secret(text, secret)
+        return text
 
     def _scrub_text_fields[T: FleetWorkspaceSummary | FleetBlockerAlert](
         self, obj: T, token: str
@@ -432,6 +768,47 @@ class FleetAggregator:
             if isinstance(v := getattr(obj, f.name), str)
         }
         return dataclasses.replace(obj, **changes)
+
+    def _scrub_analytics(
+        self, analytics: FleetAnalyticsSnapshot, token: str
+    ) -> FleetAnalyticsSnapshot:
+        projects = tuple(self._scrub_text_fields_any(p, token) for p in analytics.projects)
+        return dataclasses.replace(analytics, projects=projects)
+
+    def _scrub_text_fields_any(self, obj: Any, token: str) -> Any:
+        changes = {
+            f.name: self._scrub(v, token)
+            for f in dataclasses.fields(obj)
+            if isinstance(v := getattr(obj, f.name), str)
+        }
+        return dataclasses.replace(obj, **changes)
+
+    def _sample_host(self, token: str) -> HostTelemetrySnapshot | None:
+        if self._host_sampler is None:
+            return None
+        try:
+            host = self._host_sampler()
+            if not isinstance(host, HostTelemetrySnapshot):
+                raise TypeError("host sampler returned a non-HostTelemetrySnapshot value")
+            return dataclasses.replace(
+                host,
+                hostname=self._scrub(host.hostname, token),
+                disks=tuple(
+                    dataclasses.replace(d, mount=self._scrub(d.mount, token)) for d in host.disks
+                ),
+                history=tuple(
+                    dataclasses.replace(sample, ts_utc=self._scrub(sample.ts_utc, token))
+                    for sample in host.history
+                ),
+                checked_utc=self._scrub(host.checked_utc, token),
+                error=self._scrub(host.error, token)[:_HOST_ERROR_CAP],
+            )
+        except Exception as exc:  # noqa: BLE001 - host sampling must never break the overview
+            try:
+                error = self._scrub(f"{type(exc).__name__}: {exc}", token)[:_HOST_ERROR_CAP]
+            except Exception:  # noqa: BLE001
+                error = "host sampling failed"
+            return HostTelemetrySnapshot(available=False, checked_utc=utc_now(), error=error)
 
     def _inactive_result(
         self, target: FleetTarget, status: str, token: str, *, error: str = ""
@@ -450,10 +827,13 @@ class FleetAggregator:
             checked_utc=utc_now(),
         )
         summary = self._scrub_text_fields(summary, token)
-        return dataclasses.replace(summary, error=summary.error[:240]), ()
+        return dataclasses.replace(summary, error=summary.error[:240]), (), None
 
-    def poll_target(self, target: FleetTarget, token: str) -> _PollResult:
-        return self._poll_targets((target,), token)[0]
+    def poll_target(
+        self, target: FleetTarget, token: str
+    ) -> tuple[FleetWorkspaceSummary, tuple[FleetBlockerAlert, ...]]:
+        summary, alerts, _analytics = self._poll_targets((target,), token)[0]
+        return summary, alerts
 
     def _fetch_target(
         self, target: FleetTarget, token: str, deadline: _RequestDeadline
@@ -484,10 +864,17 @@ class FleetAggregator:
             payload = json.loads(body.decode("utf-8"))
             if not isinstance(payload, dict):
                 raise ValueError("snapshot is not a JSON object")
-            summary, alerts = parse_workspace_snapshot(target, payload, checked_utc=utc_now())
+
+            def scrub(text: str) -> str:
+                return self._scrub(text, token)
+
+            summary, alerts, analytics = _parse_snapshot_full(
+                target, payload, checked_utc=utc_now(), scrub=scrub
+            )
             return (
                 self._scrub_text_fields(summary, token),
                 tuple(self._scrub_text_fields(a, token) for a in alerts),
+                self._scrub_analytics(analytics, token),
             )
         except Exception as exc:  # noqa: BLE001 - isolate every per-target failure
             if isinstance(exc, urllib.error.HTTPError):
@@ -594,9 +981,12 @@ class FleetAggregator:
             results = self._poll_targets(targets, token)
             summaries = [r[0] for r in results]
             alerts = [a for r in results for a in r[1]]
+            parts = [r[2] for r in results if len(r) > 2 and r[2] is not None]
             return aggregate_fleet(
                 summaries,
                 alerts,
+                host=self._sample_host(token),
+                analytics=aggregate_analytics(parts),
                 coder_url=self._scrub(self._coder_url, token),
                 discovery_source=self._scrub(source, token),
                 discovery_error=self._scrub(error, token)[:300],
@@ -605,6 +995,8 @@ class FleetAggregator:
             return aggregate_fleet(
                 [],
                 [],
+                host=self._sample_host(token),
+                analytics=aggregate_analytics([]),
                 coder_url=self._scrub(self._coder_url, token),
                 discovery_source=self._scrub("none", token),
                 discovery_error=self._scrub(f"{type(exc).__name__}: {exc}", token)[:300],
