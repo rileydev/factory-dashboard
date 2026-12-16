@@ -267,7 +267,8 @@ def test_beads_join_and_epics() -> None:
         project_slug="p",
     )
     by = {t.bead_id: t for t in snap.tasks}
-    assert by["t-1"].live_status == "closed" and by["t-1"].merged
+    assert by["t-1"].live_status == "closed" and by["t-1"].has_merge_evidence
+    assert by["t-1"].merged
     assert by["t-1"].title == "Live title"
     assert by["t-1"].attempts == 2 and not by["t-1"].first_try_merged
     assert [r.ts_utc for r in by["t-1"].runs] == sorted(r.ts_utc for r in by["t-1"].runs)
@@ -277,6 +278,7 @@ def test_beads_join_and_epics() -> None:
     assert by["t-9"].live_status == "closed" and by["t-9"].first_try_merged
     assert by["t-8"].live_status == "draft"
     assert by["t-3"].live_status == "blocked"
+    assert by["t-3"].has_merge_evidence and not by["t-3"].merge_sha
     epics = {e.epic_id: e for e in snap.epics}
     assert epics["E-1"].total_tasks == 2 and epics["E-1"].merged_tasks == 1
     assert epics["E-1"].cost_per_merged_task_usd == pytest.approx(epics["E-1"].attributed_cost_usd)
@@ -395,6 +397,7 @@ def test_engine_joins_blocked_beads_status(
     (task,) = snapshot.tasks
     assert task.live_status == expected
     assert task.merged == (expected == "closed")
+    assert not task.has_merge_evidence
 
 
 def test_engine_caching_and_failures(tmp_path: Path) -> None:

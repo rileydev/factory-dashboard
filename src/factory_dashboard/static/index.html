@@ -23,7 +23,11 @@
       <h3>Active Builders</h3><div id="builders"></div>
       <h3>Active PR Shepherds</h3><div id="shepherds"></div>
       <h3>Draft Polish Queue</h3><div id="polish"></div>
-      <h3>Recent Runs</h3><div id="runs"></div>
+      <h3>Tasks (Beads)
+        <label class="muted toggle"><input id="runs-raw-toggle" type="checkbox"> raw attempts</label></h3>
+      <div id="tasks-detail-status" class="muted" role="status" hidden></div>
+      <div id="tasks"></div>
+      <div id="runs" hidden></div>
     </section>
     <section id="panel-2" class="panel"><h2>Panel 2 — Open hta/gc/* PRs &amp; R_lean Reviews</h2>
       <div id="prs"></div>
@@ -32,6 +36,17 @@
       <div id="backlog"></div>
       <div id="budget"></div>
       <div id="telemetry"></div>
+      <h3>Disk</h3><div id="disks"></div>
+      <h3>History</h3><div id="sparklines" class="sparklines"></div>
+    </section>
+    <section id="panel-analytics" class="panel"><h2>Cost &amp; Wall-Clock Analytics</h2>
+      <div id="analytics-detail-status" class="muted" role="status" hidden></div>
+      <div id="analytics-summary" class="kpis"></div>
+      <p id="analytics-cost-scope" class="muted" hidden>Unattributed spend is the LiteLLM key’s total spend minus attributed run cost, with a minimum of $0.</p>
+      <div class="controls" role="tablist" id="analytics-tabs"></div>
+      <div id="analytics-chart" class="chart"></div>
+      <div class="controls"><a id="analytics-csv" class="link csv-link" href="./api/analytics.csv?view=tasks" download>Export CSV</a></div>
+      <div id="analytics-table"></div>
     </section>
     <section id="panel-4" class="panel"><h2>Panel 4 — Live drain.log</h2>
       <div class="controls">

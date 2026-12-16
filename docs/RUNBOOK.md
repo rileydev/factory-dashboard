@@ -14,7 +14,7 @@
 - Default bind: `127.0.0.1:8374` (`python3 -m factory_dashboard --port 8374` or `factory-dashboard --port 8374`).
 - Systemd user unit: `factory-dashboard --install-systemd` writes `~/.config/systemd/user/factory-dashboard.service`.
 - Health check: `GET http://127.0.0.1:8374/api/health`.
-- Fleet Aggregator snapshot: `GET http://127.0.0.1:8374/api/snapshot` (`factory-dashboard.snapshot.v1`).
+- Fleet Aggregator snapshot at `GET http://127.0.0.1:8374/api/snapshot` (`factory-dashboard.snapshot.v1`) includes the local factory's analytics under `analytics`.
 
 ## 3. Environment Variables & Security
 - `FACTORY_DASHBOARD_BASE_PATH` / `X-Forwarded-Prefix`: subpath prefix for Coder workspace proxy (`/@<owner>/<ws>.main/apps/factory-dashboard`). Ignored for loopback `Host` requests.
@@ -30,3 +30,13 @@
 - `exact` means every run has `exact_cost_usd`. In `concurrency_weighted` mode, runs with exact cost retain it. For other runs, the engine averages `1 / concurrent runs` over the attempt interval, from end time minus `wall_s` to end time, and multiplies raw cost by that weight. Runs without a usable interval retain their raw cost. `empty` means there are no usable run records.
 - Wall time sums attempt durations. Runs are assigned to UTC buckets by end time. The 48 hourly, 30 daily, and 12 monthly buckets include the current period and are zero-filled when no runs are recorded. If LiteLLM spend is supplied to the engine, unattributed spend is the positive difference between that spend and total attributed cost, or zero when attribution meets or exceeds it.
 - The engine supports CSV views `tasks`, `epics`, `hourly`, `daily`, and `monthly`. In addition to redaction, CSV text cells that begin with `=`, `+`, `-`, `@`, a tab, or a carriage return receive a leading apostrophe.
+
+## 5. Single-factory analytics and telemetry
+
+- **Tasks (Beads)** groups attempts by bead and shows status, attempt count, total wall time, and attributed cost. Click a row or focus it and press Enter to see individual attempts, including PR links and failure reasons when available. Select **raw attempts** to switch to the recent-runs table.
+- **Cost & Wall-Clock Analytics** shows attributed cost, raw cost, unattributed spend, summed wall time, and attribution mode. Choose **By Task**, **By Epic**, **Hourly**, **Daily**, or **Monthly** to change the attributed-cost SVG chart and corresponding table. **Export CSV** downloads the selected view through the dashboard's base path.
+- **Disk** shows a usage bar per reported mount with used and free space. A mount is marked **low disk** when it reaches the default 85% usage threshold or has less than 5 GB free. **History** shows CPU, RAM, swap, and maximum disk usage across reported mounts as sparklines.
+
+`GET /api/analytics` returns the local factory's analytics as JSON. If collection fails, the response is HTTP 200 with `available: false` and an error message. The dashboard reads `drain-runs.jsonl` from its state directory and uses LiteLLM spend when budget data is available.
+
+`GET /api/analytics.csv?view=tasks` downloads `analytics-tasks.csv` as UTF-8 CSV. The `view` parameter accepts `tasks`, `epics`, `hourly`, `daily`, and `monthly`, and defaults to `tasks` when omitted. A blank or unsupported view returns HTTP 400 with the problem type `invalid_view`. Both endpoints support `HEAD`. When calling them through the Coder proxy, prepend the dashboard's base path.

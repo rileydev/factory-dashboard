@@ -30,6 +30,32 @@ button { cursor:pointer; } button:hover { border-color:var(--acc); }
 .drawer-head { display:flex; justify-content:space-between; align-items:center; }
 pre { background:var(--bg); border:1px solid var(--bd); padding:8px; white-space:pre-wrap; word-break:break-word; }
 a { color:var(--acc); }
+.toggle { margin-left:12px; font-weight:400; }
+.status-MERGED { color:var(--ok); border-color:var(--ok); } .status-CLOSED { color:var(--mut); }
+.status-IN-PROGRESS { color:var(--acc); border-color:var(--acc); } .status-DRAFT { color:var(--warn); border-color:var(--warn); }
+.task-row { cursor:pointer; } .task-row:hover { background:rgba(88,166,255,0.08); }
+.attempts-row td { background:var(--bg); padding-left:24px; }
+.meter.low > div { background:var(--bad); }
+#disks .badge { margin-left:6px; }
+.sparklines { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr)); gap:8px; }
+.spark { background:var(--bg); border:1px solid var(--bd); border-radius:6px; padding:6px 8px; }
+.spark svg { width:100%; height:40px; display:block; }
+.spark circle { fill:var(--acc); }
+.spark polyline { fill:none; stroke:var(--acc); stroke-width:2; vector-effect:non-scaling-stroke; }
+.spark-empty { min-height:40px; display:flex; align-items:center; }
+#analytics-summary .v { overflow-wrap:anywhere; }
+#analytics-cost-scope { margin:8px 0 12px; font-size:12px; }
+.chart figure { margin:0 0 8px; }
+.chart figcaption { margin-bottom:6px; font-size:13px; font-weight:600; }
+.chart svg { width:100%; display:block; }
+.chart figure > svg { height:180px; }
+.chart rect { fill:var(--acc); }
+.task-cost-bars { display:grid; grid-template-columns:fit-content(40%) minmax(0,1fr) fit-content(35%); gap:4px 10px;
+  max-height:240px; overflow:auto; margin:0; padding:0; list-style:none; }
+.task-cost-bars li { display:grid; grid-template-columns:subgrid; grid-column:1 / -1; align-items:center; overflow-wrap:anywhere; }
+.task-cost-bars svg { height:8px; border-radius:4px; background:var(--bg); }
+.task-cost-value { text-align:right; font-variant-numeric:tabular-nums; }
+.tab-active { border-color:var(--acc); color:var(--acc); }
 @media (max-width: 720px) {
   main { padding: 10px; gap: 12px; }
   .panel { padding: 10px 12px; }
