@@ -191,6 +191,27 @@ def test_discover_dict_and_list_and_headers() -> None:
     assert t2[0].agent_name == "main"
 
 
+@pytest.mark.parametrize("request_fails", [False, True])
+def test_public_coder_discovery_discards_results_if_environment_token_rotates(
+    monkeypatch: pytest.MonkeyPatch, request_fails: bool
+) -> None:
+    rotated = "token-rotated-during-discovery"
+    monkeypatch.setenv("CODER_API_TOKEN", "initial-environment-token")
+    workspace = _ws("unsafe")
+    workspace["id"] = rotated
+    opener = _Opener([workspace], exc=OSError(rotated) if request_fails else None)
+
+    def rotate_during_request(req: urllib.request.Request, timeout: float) -> _Resp:
+        monkeypatch.setenv("CODER_API_TOKEN", rotated)
+        return opener(req, timeout)
+
+    assert discover_coder_workspaces(BASE, SECRET, opener=rotate_during_request) == (
+        (),
+        "coder credentials changed during discovery",
+    )
+    assert opener.requests[0].get_header("Coder-session-token") == SECRET
+
+
 def test_query_appended_only_when_set() -> None:
     op = _Opener([])
     discover_coder_workspaces(BASE, SECRET, query="owner:me status:running", opener=op)
@@ -305,6 +326,23 @@ def test_public_static_loader_filters_environment_token(
     targets, err = load_static_fleet_targets(path)
     assert [target.slug for target in targets] == ["fine"]
     assert "#0" in err and "#1" in err and SECRET not in err
+
+
+def test_public_static_loader_discards_results_if_environment_token_rotates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rotated = "token-rotated-during-discovery"
+    monkeypatch.setenv("CODER_API_TOKEN", "initial-environment-token")
+    path = _static(tmp_path, [{"slug": "unsafe", "api_base_url": BASE, "workspace_id": rotated}])
+    read = os.read
+
+    def rotate_during_read(fd: int, size: int) -> bytes:
+        monkeypatch.setenv("CODER_API_TOKEN", rotated)
+        return read(fd, size)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "read", rotate_during_read)
+        assert load_static_fleet_targets(path) == ((), "coder credentials changed during discovery")
 
 
 @pytest.mark.parametrize("field", ["api_base_url", "app_url"])
@@ -439,6 +477,41 @@ def test_service_filters_static_targets_with_token(tmp_path: Path, token_source:
     assert "credential material" in err and SECRET not in err
 
 
+@pytest.mark.parametrize("coder_url", ["", BASE])
+def test_service_withholds_static_targets_if_token_file_permissions_change(
+    tmp_path: Path, coder_url: str
+) -> None:
+    path = _static(
+        tmp_path,
+        [
+            {"slug": "unsafe", "api_base_url": BASE, "workspace_id": SECRET},
+            {"slug": "safe", "api_base_url": BASE},
+        ],
+    )
+    token_file = _tokfile(tmp_path, SECRET.encode())
+    opener = _Opener([_ws("coder")])
+    clock = _Clock()
+    svc = FleetDiscoveryService(
+        coder_url=coder_url,
+        env={},
+        token_file=token_file,
+        static_targets_file=path,
+        opener=opener,
+        clock=clock,
+    )
+    first = svc.get_targets()
+    assert {target.slug for target in first[0]} == ({"safe", "coder"} if coder_url else {"safe"})
+
+    token_file.chmod(0o644)
+    clock.now = 1
+    assert svc.get_targets() == ((), "none", "coder token file must be mode 0600 or stricter")
+    assert len(opener.requests) == int(bool(coder_url))
+
+    token_file.chmod(0o600)
+    clock.now = 2
+    assert svc.get_targets() == first
+
+
 def test_service_scrubs_token_from_static_validation_error(tmp_path: Path) -> None:
     path = _static(tmp_path, [{"slug": SECRET, "api_base_url": "invalid"}])
     svc = FleetDiscoveryService(token=SECRET, static_targets_file=path)
@@ -447,7 +520,7 @@ def test_service_scrubs_token_from_static_validation_error(tmp_path: Path) -> No
     assert "invalid api_base_url" in err and SECRET not in err
 
 
-@pytest.mark.parametrize("token_source", ["explicit", "file", "missing-file"])
+@pytest.mark.parametrize("token_source", ["explicit", "file"])
 def test_service_filters_environment_token_when_it_is_not_used_for_authentication(
     tmp_path: Path, token_source: str
 ) -> None:
@@ -459,22 +532,15 @@ def test_service_filters_environment_token_when_it_is_not_used_for_authenticatio
     svc = FleetDiscoveryService(
         coder_url=BASE,
         token=active_token if token_source == "explicit" else "",
-        token_file=(
-            _tokfile(tmp_path, active_token.encode())
-            if token_source == "file"
-            else tmp_path / "missing"
-        ),
+        token_file=_tokfile(tmp_path, active_token.encode()) if token_source == "file" else None,
         env={"CODER_API_TOKEN": SECRET},
         static_targets_file=path,
         opener=opener,
     )
     targets, source, err = svc.get_targets()
     assert "credential material" in err and SECRET not in err
-    if token_source == "missing-file":
-        assert (targets, source) == ((), "none") and not opener.requests
-    else:
-        assert [target.slug for target in targets] == ["safe"] and source == "coder"
-        assert opener.requests[-1].get_header("Coder-session-token") == active_token
+    assert [target.slug for target in targets] == ["safe"] and source == "coder"
+    assert opener.requests[-1].get_header("Coder-session-token") == active_token
 
 
 def test_service_scrubs_both_tokens_before_truncating_coder_error() -> None:
@@ -527,7 +593,10 @@ def test_service_resolves_rotated_and_removed_token(
     _static(tmp_path, [{"slug": "static", "api_base_url": BASE}])
     clock.now = rotation_time + 1
     assert svc.get_token() == ""
-    assert svc.get_targets()[1] == "static"
+    if token_file is None:
+        assert svc.get_targets()[1] == "static"
+    else:
+        assert svc.get_targets() == ((), "none", "cannot open coder token file")
     assert len(opener.requests) == 2
 
 

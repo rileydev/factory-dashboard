@@ -18,9 +18,11 @@ from factory_dashboard.models import FleetTarget, validate_workspace_slug
 from factory_dashboard.telemetry import scrub_secret
 
 type _DiscoveryResult = tuple[tuple[FleetTarget, ...], str, str]
+type _CredentialState = tuple[tuple[str, str], str]
 
 RESERVED_SLUGS = frozenset({"overview", "events"})
 TOKEN_MODE_ERROR = "coder token file must be mode 0600 or stricter"
+_CREDENTIALS_CHANGED_ERROR = "coder credentials changed during discovery"
 _MAX_TOKEN_BYTES = 4096
 _MAX_BODY_BYTES = 5_000_000
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
@@ -210,16 +212,22 @@ def discover_coder_workspaces(
     opener: Callable[..., Any] | None = None,
     timeout_s: float = 5.0,
 ) -> tuple[tuple[FleetTarget, ...], str]:
-    return _discover_coder_workspaces(
+    env_token = _environment_token().strip(" ")
+    tokens = (token, env_token)
+    result = _discover_coder_workspaces(
         coder_url,
         token,
-        tokens=(token, _environment_token().strip(" ")),
+        tokens=tokens,
         query=query,
         app_slug=app_slug,
         include_non_running=include_non_running,
         opener=opener,
         timeout_s=timeout_s,
     )
+    current_env_token = _environment_token().strip(" ")
+    if current_env_token != env_token:
+        return (), _scrub_error(_CREDENTIALS_CHANGED_ERROR, (*tokens, current_env_token))
+    return result
 
 
 def _discover_coder_workspaces(
@@ -342,8 +350,12 @@ def _discover_coder_workspaces(
 
 def load_static_fleet_targets(path: Path) -> tuple[tuple[FleetTarget, ...], str]:
     """Load static targets from a JSON file; never raises."""
-    tokens = (_environment_token().strip(" "),)
+    env_token = _environment_token().strip(" ")
+    tokens = (env_token,)
     targets, error = _load_static_fleet_targets(path, tokens)
+    current_env_token = _environment_token().strip(" ")
+    if current_env_token != env_token:
+        return (), _scrub_error(_CREDENTIALS_CHANGED_ERROR, (*tokens, current_env_token))
     return targets, _scrub_error(error, tokens)
 
 
@@ -451,13 +463,13 @@ class FleetDiscoveryService:
         self._env = env
         self._opener = opener
         self._clock = clock or time.monotonic
-        self._cached: tuple[float, tuple[str, str], _DiscoveryResult] | None = None
+        self._cached: tuple[float, _CredentialState, _DiscoveryResult] | None = None
 
     def get_token(self) -> str:
         """Internal only; never serialize."""
         return self._explicit_token or load_coder_token(self._env, self._token_file)[0]
 
-    def _resolve_credentials(self) -> tuple[tuple[str, str], str]:
+    def _resolve_credentials(self) -> _CredentialState:
         token = self._explicit_token
         token_error = ""
         if not token and (self._coder_url or self._static_file is not None):
@@ -465,6 +477,10 @@ class FleetDiscoveryService:
         return (token, _environment_token(self._env).strip(" ")), token_error
 
     def _refresh(self, tokens: tuple[str, str], token_error: str) -> _DiscoveryResult:
+        # Static target fields can contain the credential from a configured token file.
+        if self._token_file is not None and token_error:
+            return (), "none", _scrub_error(token_error, tokens)
+
         errors: list[str] = []
         coder: tuple[FleetTarget, ...] = ()
         static: tuple[FleetTarget, ...] = ()
@@ -505,21 +521,21 @@ class FleetDiscoveryService:
 
     def get_targets(self) -> tuple[tuple[FleetTarget, ...], str, str]:
         now = self._clock()
-        tokens, token_error = self._resolve_credentials()
+        credentials = self._resolve_credentials()
         cached = self._cached
         if cached is not None:
-            cached_at, cached_tokens, cached_result = cached
-            if now - cached_at < self._ttl and tokens == cached_tokens:
+            cached_at, cached_credentials, cached_result = cached
+            if now - cached_at < self._ttl and credentials == cached_credentials:
                 return cached_result
 
+        tokens, token_error = credentials
         result = self._refresh(tokens, token_error)
-        current_tokens, _ = self._resolve_credentials()
-        if current_tokens != tokens:
-            error = _scrub_error(
-                "coder credentials changed during discovery", (*tokens, *current_tokens)
-            )
+        current_credentials = self._resolve_credentials()
+        if current_credentials != credentials:
+            current_tokens, _ = current_credentials
+            error = _scrub_error(_CREDENTIALS_CHANGED_ERROR, (*tokens, *current_tokens))
             return (), "none", error
-        self._cached = now, tokens, result
+        self._cached = now, credentials, result
         return result
 
     def get_target_map(self) -> dict[str, FleetTarget]:
