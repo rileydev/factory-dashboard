@@ -380,7 +380,7 @@ class FakeServer:
 
 def test_main_serves_and_shuts_down(monkeypatch: pytest.MonkeyPatch) -> None:
     server = FakeServer()
-    monkeypatch.setattr(cli, "create_server", lambda _c: server)
+    monkeypatch.setattr(cli, "create_server", lambda _c, **_k: server)
     monkeypatch.setattr(
         cli.signal, "signal", lambda sig, handler: server.handlers.__setitem__(sig, handler)
     )
@@ -395,8 +395,8 @@ def test_main_real_ephemeral_server(monkeypatch: pytest.MonkeyPatch) -> None:
     created: list[Any] = []
     real = cli.create_server
 
-    def make(config: DashboardConfig) -> Any:
-        srv = real(config)
+    def make(config: DashboardConfig, **kw: Any) -> Any:
+        srv = real(config, **kw)
         created.append(srv)
         threading.Timer(0.2, srv.shutdown).start()
         return srv
@@ -727,7 +727,9 @@ def test_main_rejects_credential_bearing_coder_url(
 ) -> None:
     monkeypatch.setattr(cli.Path, "home", classmethod(lambda _c: tmp_path))
     monkeypatch.setattr(cli.shutil, "which", lambda _n: None)
-    monkeypatch.setattr(cli, "create_fleet_server", lambda _c: pytest.fail("fleet server started"))
+    monkeypatch.setattr(
+        cli, "create_fleet_server", lambda _c, **_k: pytest.fail("fleet server started")
+    )
     url = f"https://user:{TOKEN}@coder.example"
     argv = flags if from_env else [*flags, "--coder-url", url]
     env = {"CODER_URL": url} if from_env else {}
@@ -822,13 +824,15 @@ def test_main_install_fleet_reload_failure(
 def test_main_dispatches_to_fleet_server(monkeypatch: pytest.MonkeyPatch) -> None:
     server = FakeServer()
     seen: list[DashboardConfig] = []
+    apps: list[Any] = []
 
-    def make(config: DashboardConfig) -> FakeServer:
+    def make(config: DashboardConfig, **kw: Any) -> FakeServer:
         seen.append(config)
+        apps.append(kw["app"])
         return server
 
     monkeypatch.setattr(cli, "create_fleet_server", make)
-    monkeypatch.setattr(cli, "create_server", lambda _c: pytest.fail("single server used"))
+    monkeypatch.setattr(cli, "create_server", lambda _c, **_k: pytest.fail("single server used"))
     monkeypatch.setattr(
         cli.signal, "signal", lambda sig, handler: server.handlers.__setitem__(sig, handler)
     )
@@ -864,3 +868,107 @@ def test_fleet_unit_persists_supervisor_toml() -> None:
     cfg = cli.resolve_config(args, {})
     unit = cli.render_fleet_systemd_unit(cfg, python_executable="python3")
     assert "--supervisor-toml /srv/fleet/supervisor.toml" in unit
+
+
+def _ns(argv: list[str]) -> Any:
+    return cli.build_parser().parse_args(argv)
+
+
+def test_telemetry_defaults_and_env_precedence() -> None:
+    assert cli.resolve_telemetry_settings(_ns([]), {}) == cli.TelemetrySettings()
+    env = {
+        "FACTORY_DASHBOARD_DISK_WARN_PCT": "70",
+        "FACTORY_DASHBOARD_HISTORY_MAX_SAMPLES": "50",
+        "FACTORY_DASHBOARD_ANALYTICS_CACHE_TTL_S": "3.5",
+    }
+    got = cli.resolve_telemetry_settings(_ns([]), env)
+    assert (got.disk_warn_pct, got.history_max_samples, got.analytics_cache_ttl_s) == (
+        70.0,
+        50,
+        3.5,
+    )
+    got = cli.resolve_telemetry_settings(
+        _ns(
+            [
+                "--disk-warn-pct",
+                "90",
+                "--history-max-samples",
+                "10",
+                "--analytics-cache-ttl-s",
+                "0",
+                "--no-host-telemetry",
+            ]
+        ),
+        env,
+    )
+    assert (got.disk_warn_pct, got.history_max_samples, got.analytics_cache_ttl_s) == (
+        90.0,
+        10,
+        0.0,
+    )
+    assert got.host_telemetry is False
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--disk-warn-pct", "0"],
+        ["--disk-warn-pct", "101"],
+        ["--disk-warn-pct", "nan"],
+        ["--disk-warn-pct", "abc"],
+        ["--history-max-samples", "0"],
+        ["--history-max-samples", "1.5"],
+        ["--history-max-samples", "999999999"],
+        ["--analytics-cache-ttl-s", "-1"],
+        ["--analytics-cache-ttl-s", "inf"],
+    ],
+)
+def test_telemetry_validation_exits(argv: list[str], capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        cli.main([*argv, "--dry-run"], env={})
+    assert "--" in capsys.readouterr().err
+
+
+def test_dry_run_includes_telemetry(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["--dry-run", "--disk-warn-pct", "80"], env={}) == 0
+    assert json.loads(capsys.readouterr().out)["telemetry"]["disk_warn_pct"] == 80.0
+
+
+def test_units_render_telemetry_flags() -> None:
+    settings = cli.TelemetrySettings(70.0, 20, 2.0, host_telemetry=False)
+    config = DashboardConfig(coder_url="https://coder.example/")
+    single = cli.render_systemd_unit(config, settings=settings)
+    fleet = cli.render_fleet_systemd_unit(config, settings=settings)
+    for text in (single, fleet):
+        assert "--disk-warn-pct=70.0" in text
+        assert "--history-max-samples=20" in text
+        assert "--analytics-cache-ttl-s=2.0" in text
+    assert "--no-host-telemetry" in fleet
+    assert "--no-host-telemetry" not in single
+    assert "--no-host-telemetry" not in cli.render_fleet_systemd_unit(config)
+    assert "--disk-warn-pct=85.0" in cli.render_systemd_unit(config)
+
+
+def test_install_units_pass_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli.shutil, "which", lambda _n: None)
+    settings = cli.TelemetrySettings(60.0, 5, 1.0)
+    config = DashboardConfig(coder_url="https://coder.example/")
+    path = cli.install_systemd_unit(config, unit_dir=tmp_path, settings=settings)
+    assert "--disk-warn-pct=60.0" in path.read_text()
+    path = cli.install_fleet_systemd_unit(config, unit_dir=tmp_path, settings=settings)
+    assert "--history-max-samples=5" in path.read_text()
+
+
+def test_build_apps_wire_settings(tmp_path: Path) -> None:
+    settings = cli.TelemetrySettings(60.0, 5, 1.0)
+    config = DashboardConfig(state_dir=tmp_path, repo_dir=tmp_path)
+    app = cli.build_dashboard_app(config, settings)
+    try:
+        assert app.analytics_engine._ttl == 1.0
+        assert app.telemetry_service._sampler._warn_pct == 60.0
+    finally:
+        app.shutdown_event.set()
+    fleet = cli.build_fleet_app(config, settings)
+    assert fleet.host_sampler is not None and fleet.host_sampler._warn_pct == 60.0
+    off = cli.build_fleet_app(config, cli.TelemetrySettings(host_telemetry=False))
+    assert off.host_sampler is None

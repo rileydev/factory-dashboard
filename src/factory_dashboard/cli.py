@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -14,16 +15,21 @@ import sys
 import tempfile
 import threading
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from types import FrameType
 from typing import Any
 
 from factory_dashboard.fleet_discovery import normalize_coder_url
-from factory_dashboard.fleet_server import create_fleet_server
+from factory_dashboard.fleet_server import FleetApp, create_fleet_server
 from factory_dashboard.models import DashboardConfig, parse_coder_base_path
 from factory_dashboard.security import build_security_policy, parse_external_access_url
-from factory_dashboard.server import create_server
+from factory_dashboard.server import DashboardApp, create_server
+from factory_dashboard.telemetry import (
+    CgroupTelemetrySampler,
+    HostTelemetrySampler,
+    TelemetryService,
+)
 
 DEFAULT_UNIT_NAME = "factory-dashboard.service"
 DEFAULT_FLEET_UNIT_NAME = "factory-fleet-dashboard.service"
@@ -40,6 +46,23 @@ _RUNTIME_CONFIG_FIELDS = (
     "sse_poll_interval_s",
     "max_sse_clients",
 )
+DEFAULT_DISK_WARN_PCT = 85.0
+DEFAULT_HISTORY_MAX_SAMPLES = 360
+DEFAULT_ANALYTICS_CACHE_TTL_S = 15.0
+MAX_HISTORY_MAX_SAMPLES = 100_000
+
+
+@dataclass(frozen=True)
+class TelemetrySettings:
+    """Disk/history/analytics/host-telemetry knobs resolved from CLI flags and env."""
+
+    disk_warn_pct: float = DEFAULT_DISK_WARN_PCT
+    history_max_samples: int = DEFAULT_HISTORY_MAX_SAMPLES
+    analytics_cache_ttl_s: float = DEFAULT_ANALYTICS_CACHE_TTL_S
+    host_telemetry: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 class SystemdReloadError(RuntimeError):
@@ -67,6 +90,32 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--budget-cache-ttl-s", type=float, default=None)
     p.add_argument("--sse-poll-interval-s", type=float, default=None)
     p.add_argument("--max-sse-clients", type=int, default=None)
+    p.add_argument(
+        "--disk-warn-pct",
+        type=str,
+        default=None,
+        help="Disk used %% that raises low-disk pressure (default 85.0, "
+        "env FACTORY_DASHBOARD_DISK_WARN_PCT).",
+    )
+    p.add_argument(
+        "--history-max-samples",
+        type=str,
+        default=None,
+        help="Telemetry history ring buffer size (default 360, "
+        "env FACTORY_DASHBOARD_HISTORY_MAX_SAMPLES).",
+    )
+    p.add_argument(
+        "--analytics-cache-ttl-s",
+        type=str,
+        default=None,
+        help="Analytics cache TTL seconds (default 15.0, "
+        "env FACTORY_DASHBOARD_ANALYTICS_CACHE_TTL_S).",
+    )
+    p.add_argument(
+        "--no-host-telemetry",
+        action="store_true",
+        help="Disable the host VM sampler in --fleet mode.",
+    )
     p.add_argument("--dry-run", action="store_true", help="Print resolved config as JSON.")
     p.add_argument("--print-systemd-unit", action="store_true")
     p.add_argument("--install-systemd", action="store_true")
@@ -96,6 +145,107 @@ def _pick(cli: Any, env: Mapping[str, str], key: str, default: Any) -> Any:
     if value:
         return value
     return default
+
+
+def _parse_number(raw: Any, name: str, kind: type) -> Any:
+    try:
+        value = kind(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"invalid {name}: {raw!r}") from None
+    if kind is float and not math.isfinite(value):
+        raise ValueError(f"invalid {name}: {raw!r}")
+    return value
+
+
+def resolve_telemetry_settings(
+    args: argparse.Namespace, env: Mapping[str, str] | None = None
+) -> TelemetrySettings:
+    """Resolve and validate telemetry flags (CLI, then env, then defaults)."""
+    env = os.environ if env is None else env
+    disk = _parse_number(
+        _pick(
+            getattr(args, "disk_warn_pct", None),
+            env,
+            "FACTORY_DASHBOARD_DISK_WARN_PCT",
+            DEFAULT_DISK_WARN_PCT,
+        ),
+        "--disk-warn-pct",
+        float,
+    )
+    if not 0.0 < disk <= 100.0:
+        raise ValueError(f"--disk-warn-pct must be in (0, 100]: {disk!r}")
+    history = _parse_number(
+        _pick(
+            getattr(args, "history_max_samples", None),
+            env,
+            "FACTORY_DASHBOARD_HISTORY_MAX_SAMPLES",
+            DEFAULT_HISTORY_MAX_SAMPLES,
+        ),
+        "--history-max-samples",
+        int,
+    )
+    if not 1 <= history <= MAX_HISTORY_MAX_SAMPLES:
+        raise ValueError(f"--history-max-samples must be in [1, {MAX_HISTORY_MAX_SAMPLES}]")
+    ttl = _parse_number(
+        _pick(
+            getattr(args, "analytics_cache_ttl_s", None),
+            env,
+            "FACTORY_DASHBOARD_ANALYTICS_CACHE_TTL_S",
+            DEFAULT_ANALYTICS_CACHE_TTL_S,
+        ),
+        "--analytics-cache-ttl-s",
+        float,
+    )
+    if ttl < 0:
+        raise ValueError(f"--analytics-cache-ttl-s must be >= 0: {ttl!r}")
+    return TelemetrySettings(
+        disk_warn_pct=disk,
+        history_max_samples=history,
+        analytics_cache_ttl_s=ttl,
+        host_telemetry=not getattr(args, "no_host_telemetry", False),
+    )
+
+
+def build_dashboard_app(config: DashboardConfig, settings: TelemetrySettings) -> DashboardApp:
+    """Build the single-workspace app with the resolved telemetry settings."""
+    telemetry = TelemetryService(
+        config.repo_dir,
+        beads_dir=config.beads_dir,
+        litellm_base_url=os.environ.get("LITELLM_BASE_URL", ""),
+        litellm_api_key=os.environ.get("LITELLM_API_KEY", ""),
+        beads_cache_ttl_s=config.beads_cache_ttl_s,
+        budget_cache_ttl_s=config.budget_cache_ttl_s,
+        sampler=CgroupTelemetrySampler(
+            workspace_disk_path=str(config.repo_dir.absolute()),
+            disk_warn_pct=settings.disk_warn_pct,
+            history_maxlen=settings.history_max_samples,
+        ),
+    )
+    return DashboardApp(
+        config,
+        telemetry_service=telemetry,
+        analytics_cache_ttl_s=settings.analytics_cache_ttl_s,
+    )
+
+
+def build_fleet_app(config: DashboardConfig, settings: TelemetrySettings) -> FleetApp:
+    """Build the fleet app with the resolved telemetry settings."""
+    sampler = (
+        HostTelemetrySampler(
+            disk_warn_pct=settings.disk_warn_pct, history_maxlen=settings.history_max_samples
+        )
+        if settings.host_telemetry
+        else None
+    )
+    return FleetApp(config, host_telemetry=settings.host_telemetry, host_sampler=sampler)
+
+
+def _telemetry_argv(settings: TelemetrySettings) -> list[str]:
+    return [
+        f"--disk-warn-pct={settings.disk_warn_pct}",
+        f"--history-max-samples={settings.history_max_samples}",
+        f"--analytics-cache-ttl-s={settings.analytics_cache_ttl_s}",
+    ]
 
 
 def _validated_coder_url(raw: str) -> str:
@@ -267,7 +417,12 @@ def _quote(arg: str) -> str:
     return f'"{escaped}"'
 
 
-def render_systemd_unit(config: DashboardConfig, *, python_executable: str | None = None) -> str:
+def render_systemd_unit(
+    config: DashboardConfig,
+    *,
+    python_executable: str | None = None,
+    settings: TelemetrySettings | None = None,
+) -> str:
     """Render a systemd user unit. Never embeds secret environment variables."""
     python = python_executable or sys.executable or "python3"
     argv = [
@@ -308,6 +463,7 @@ def render_systemd_unit(config: DashboardConfig, *, python_executable: str | Non
     argv.extend(
         f"--{name.replace('_', '-')}={getattr(config, name)}" for name in _RUNTIME_CONFIG_FIELDS
     )
+    argv += _telemetry_argv(settings or TelemetrySettings())
     exec_start = " ".join(_quote(a) for a in argv)
     return (
         "[Unit]\n"
@@ -373,11 +529,12 @@ def install_systemd_unit(
     unit_name: str = DEFAULT_UNIT_NAME,
     python_executable: str | None = None,
     runner: Callable[..., Any] | None = None,
+    settings: TelemetrySettings | None = None,
 ) -> Path:
     """Atomically write the user unit and reload systemd if available."""
     _validate_unit_name(unit_name)
     target_dir = unit_dir if unit_dir is not None else Path.home() / ".config/systemd/user"
-    content = render_systemd_unit(config, python_executable=python_executable)
+    content = render_systemd_unit(config, python_executable=python_executable, settings=settings)
     return _write_unit(content, target_dir, unit_name, runner)
 
 
@@ -386,6 +543,7 @@ def render_fleet_systemd_unit(
     *,
     python_executable: str | None = None,
     env_file: str = DEFAULT_FLEET_ENV_FILE,
+    settings: TelemetrySettings | None = None,
 ) -> str:
     """Render the always-on fleet user unit. Secrets come only from ``env_file``."""
     python = python_executable or sys.executable or "python3"
@@ -423,6 +581,10 @@ def render_fleet_systemd_unit(
         allowed_hosts = (*allowed_hosts, external_host)
     if allowed_hosts:
         argv.append(f"--allowed-hosts={','.join(allowed_hosts)}")
+    settings = settings or TelemetrySettings()
+    argv += _telemetry_argv(settings)
+    if not settings.host_telemetry:
+        argv.append("--no-host-telemetry")
     exec_start = " ".join(_quote(a) for a in argv)
     return (
         "[Unit]\n"
@@ -450,13 +612,14 @@ def install_fleet_systemd_unit(
     python_executable: str | None = None,
     env_file: str = DEFAULT_FLEET_ENV_FILE,
     runner: Callable[..., Any] | None = None,
+    settings: TelemetrySettings | None = None,
 ) -> Path:
     """Atomically write the fleet user unit and reload systemd if available."""
     if len(unit_name) > 255 or _FLEET_UNIT_NAME_RE.fullmatch(unit_name) is None:
         raise ValueError(f"invalid systemd unit name: {unit_name!r}")
     target_dir = unit_dir if unit_dir is not None else Path.home() / ".config/systemd/user"
     content = render_fleet_systemd_unit(
-        config, python_executable=python_executable, env_file=env_file
+        config, python_executable=python_executable, env_file=env_file, settings=settings
     )
     return _write_unit(content, target_dir, unit_name, runner)
 
@@ -480,21 +643,23 @@ def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = N
     args = parser.parse_args(argv)
     try:
         config = resolve_config(args, env)
+        settings = resolve_telemetry_settings(args, env)
     except ValueError as exc:
         parser.error(str(exc))
     if args.dry_run:
         payload = {
             "config": config.to_dict(),
+            "telemetry": settings.to_dict(),
             "security_policy": build_security_policy(config).to_dict(),
         }
         print(json.dumps(payload, indent=2, sort_keys=True))
         return 0
     if args.print_systemd_unit:
-        print(render_systemd_unit(config), end="")
+        print(render_systemd_unit(config, settings=settings), end="")
         return 0
     if args.install_systemd:
         try:
-            path = install_systemd_unit(config, unit_name=args.systemd_unit_name)
+            path = install_systemd_unit(config, unit_name=args.systemd_unit_name, settings=settings)
         except ValueError as exc:
             parser.error(str(exc))
         except SystemdReloadError as exc:
@@ -506,9 +671,11 @@ def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = N
     if args.print_fleet_systemd_unit or args.install_fleet_systemd:
         try:
             if args.print_fleet_systemd_unit:
-                print(render_fleet_systemd_unit(config), end="")
+                print(render_fleet_systemd_unit(config, settings=settings), end="")
                 return 0
-            path = install_fleet_systemd_unit(config, unit_name=args.fleet_unit_name)
+            path = install_fleet_systemd_unit(
+                config, unit_name=args.fleet_unit_name, settings=settings
+            )
         except ValueError as exc:
             parser.error(str(exc))
         except SystemdReloadError as exc:
@@ -518,7 +685,11 @@ def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = N
         print(format_tailscale_serve_instructions(config), end="")
         return 0
 
-    server = create_fleet_server(config) if config.fleet_mode else create_server(config)
+    server = (
+        create_fleet_server(config, app=build_fleet_app(config, settings))
+        if config.fleet_mode
+        else create_server(config, app=build_dashboard_app(config, settings))
+    )
 
     def _stop(_signum: int, _frame: FrameType | None) -> None:
         threading.Thread(target=server.shutdown, daemon=True).start()

@@ -19,6 +19,15 @@ The v0.3 analytics engine reads `drain-runs.jsonl` and joins live Beads titles, 
 
 The engine can export task, epic, hourly, daily, and monthly rollups as CSV. See the operator runbook for input limits and redaction behavior. [Operator runbook](docs/RUNBOOK.md#4-analytics-engine)
 
+## Telemetry configuration
+
+- `--disk-warn-pct` sets the disk usage warning threshold (default 85%).
+- `--history-max-samples` sets the telemetry history ring buffer capacity (default 360 samples).
+- `--analytics-cache-ttl-s` sets the single-factory analytics cache lifetime (default 15 seconds). Use `0` to rebuild on every snapshot request.
+- `--no-host-telemetry` disables the fleet host VM sampler, which is enabled by default.
+
+Use `factory-dashboard --dry-run` to inspect the resolved settings under `telemetry`. See the runbook for environment variables, valid ranges, and systemd configuration. [Telemetry and analytics settings](docs/RUNBOOK.md#telemetry-and-analytics-settings)
+
 ## Local Setup & Verification
 
 ```bash
