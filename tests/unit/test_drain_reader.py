@@ -2,11 +2,16 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 from pathlib import Path
 
 import pytest
 
-from factory_dashboard.drain_reader import infer_worker_model, read_drain_snapshot
+from factory_dashboard.drain_reader import (
+    infer_worker_model,
+    read_drain_snapshot,
+    read_wave_babysitting,
+)
 from factory_dashboard.models import (
     AttemptedBead,
     DraftPolishEntry,
@@ -14,6 +19,7 @@ from factory_dashboard.models import (
     DrainSnapshot,
     RunRecord,
     ShepherdPR,
+    WaveBabysittingStats,
     WorkerSlot,
 )
 
@@ -31,6 +37,45 @@ def write_status(state_dir: Path, **fields: object) -> None:
     write_json(
         state_dir / "drain-status.json", {"state": "running", "updated_utc": FRESH, **fields}
     )
+
+
+def test_wave_babysitting_reads_stop_reasons_and_can_scope_a_wave(tmp_path: Path) -> None:
+    (tmp_path / "drain.log").write_bytes(
+        b"[2026-12-15T11:57:00Z] STOP (paused) c=2\n"
+        b"[2026-12-15T11:58:00Z] START v4 repo=team/repo\n"
+        b"[2026-12-15T11:59:00Z] drain.pause requested\n"
+        b"[2026-12-15T11:59:10Z] STOP (paused (/state/drain.pause)) c=2\n"
+        b"[2026-12-15T11:59:15Z] STOP (budget_stop ($11/$10)) c=1\n"
+        b"[2026-12-15T11:59:20Z] WARN last wave had circuit_breaker_stop \xff\n"
+        b"[2026-12-15T11:59:30Z] STOP (circuit_breaker_stop (3)) c=1\n"
+        b"[2026-12-15T11:59:40Z] STOP (interrupted) c=0\n"
+        b"[2026-12-15T12:00:00Z] budget_stop\n"
+        b"circuit_breaker_stop\n"
+    )
+    assert read_wave_babysitting(tmp_path) == WaveBabysittingStats(2, 2, 2)
+    assert read_wave_babysitting(
+        tmp_path, start_utc=NOW - dt.timedelta(minutes=2), end_utc=NOW
+    ) == WaveBabysittingStats(1, 1, 1)
+    assert read_wave_babysitting(
+        tmp_path,
+        start_utc=NOW.replace(tzinfo=None) - dt.timedelta(minutes=2),
+        end_utc=NOW.replace(tzinfo=None),
+    ) == WaveBabysittingStats(1, 1, 1)
+
+
+def test_wave_babysitting_refuses_symlinked_files_directories_and_fifos(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "drain.log").write_text("STOP (paused)\n", encoding="utf-8")
+    (tmp_path / "alias").symlink_to(source, target_is_directory=True)
+    link = tmp_path / "drain.log"
+    link.symlink_to(source / "drain.log")
+    assert read_wave_babysitting(tmp_path) == WaveBabysittingStats()
+    assert read_wave_babysitting(tmp_path / "alias") == WaveBabysittingStats()
+    link.unlink()
+    os.mkfifo(link)
+    assert read_wave_babysitting(tmp_path) == WaveBabysittingStats()
+    assert read_wave_babysitting(tmp_path / "missing") == WaveBabysittingStats()
 
 
 def test_reads_v4_status(tmp_path: Path) -> None:
