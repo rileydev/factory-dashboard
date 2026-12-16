@@ -1,0 +1,48 @@
+{
+  "captures": [
+    {
+      "route": "/",
+      "viewport": "1440x900",
+      "label": "Desktop",
+      "screenshot_path": "desktop.png",
+      "sha256": "1b1a0116a732a4da7782a3d9eab4c44c8bf3e6aa8c251c4750bc3ca54848b380",
+      "size_bytes": 285094,
+      "console_errors": [],
+      "page_errors": [],
+      "axe_violations": []
+    },
+    {
+      "route": "/",
+      "viewport": "390x844",
+      "label": "Mobile",
+      "screenshot_path": "mobile.png",
+      "sha256": "aae1465e5a57c2a212db7b451062f91430cede1c4ed280eb663255526bb52b83",
+      "size_bytes": 328947,
+      "console_errors": [],
+      "page_errors": [],
+      "axe_violations": []
+    },
+    {
+      "route": "/fleet",
+      "viewport": "1440x900",
+      "label": "Fleet Desktop",
+      "screenshot_path": "fleet-desktop.png",
+      "sha256": "08bdef70ae61fbcfa0c7811e22ae54359054a3ec3aaa85e011174e30bf66b497",
+      "size_bytes": 133452,
+      "console_errors": [],
+      "page_errors": [],
+      "axe_violations": []
+    },
+    {
+      "route": "/fleet",
+      "viewport": "390x844",
+      "label": "Fleet Mobile",
+      "screenshot_path": "fleet-mobile.png",
+      "sha256": "6802f31abd918c883930f35976bf46dbf42e667ca0ed4f50890c88312f4a9dd0",
+      "size_bytes": 162646,
+      "console_errors": [],
+      "page_errors": [],
+      "axe_violations": []
+    }
+  ]
+}
