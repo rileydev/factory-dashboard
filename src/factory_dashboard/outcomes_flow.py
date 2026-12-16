@@ -552,12 +552,16 @@ def _convoys(
 
 
 def compute_fleet_utilization(
-    history: Iterable[TelemetrySample], *, workers_configured: int = 0
+    history: Iterable[TelemetrySample],
+    *,
+    workers_configured: int = 0,
+    max_sample_gap_s: float | None = None,
 ) -> FleetUtilization:
     """Integrate the observed slot counts between samples, including idle time in the denominator.
 
     Legacy samples with absent counts contribute no slot time to the affected metric.
     A single timestamp gives an instantaneous estimate (for a newly started buffer).
+    When a maximum sample gap is given, longer intervals are unobserved.
     """
     samples = {
         time: sample for sample in history if (time := _timestamp(sample.ts_utc)) is not None
@@ -569,9 +573,13 @@ def compute_fleet_utilization(
 
     busy_time = busy_capacity = starved_time = starved_capacity = mem_time = mem_capacity = 0.0
     for start, seconds in intervals:
+        if max_sample_gap_s is not None and seconds > max_sample_gap_s:
+            continue
         sample = samples[start]
         busy, idle, throttled = sample.workers_busy, sample.workers_idle, sample.workers_throttled
         known = [value for value in (busy, idle, throttled) if value is not None]
+        if not known:
+            continue
         observed_slots = sum(known)
         slots = observed_slots if len(known) == 3 else workers_configured
         if slots <= 0 or observed_slots > slots or any(value < 0 for value in known):

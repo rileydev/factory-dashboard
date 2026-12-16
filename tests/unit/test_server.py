@@ -536,6 +536,44 @@ def test_outcomes_uses_shipped_pr_and_windowed_accounting(
     )
 
 
+def test_outcomes_infrastructure_charges_once_for_overlapping_host_time(
+    httpd: FactoryDashboardServer, config: DashboardConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    httpd.app.config = replace(config, host_monthly_cost_usd=730)
+    monkeypatch.setattr(server_module, "load_beads_via_bd", lambda *_: [])
+    now = dt.datetime.now(dt.UTC)
+    start = now - dt.timedelta(days=30)
+    end = now - dt.timedelta(days=1)
+    half_hour = dt.timedelta(minutes=30)
+    runs = [
+        {
+            "bead_id": f"fd-{n}",
+            "outcome": "failed",
+            "ts_utc": completed.isoformat() if legacy else start.isoformat(),
+            "end_ts": "" if legacy else completed.isoformat(),
+            "wall_s": 3600,
+            "cost_usd": 100 if completed > now else 0,
+        }
+        for n, (completed, legacy) in enumerate(
+            (
+                (end, False),
+                (end, True),
+                (end + half_hour, False),
+                (start + half_hour, False),
+                (now + half_hour, False),
+            )
+        )
+    ]
+    (config.state_dir / "drain-runs.jsonl").write_text("\n".join(map(json.dumps, runs)))
+
+    response, body = _request(httpd, "/api/outcomes")
+    assert response.status == 200
+    economics = json.loads(body)["economics"]
+    assert economics["c_infra_used_usd"] == pytest.approx(2.5)
+    assert economics["c_infra_idle_tax_usd"] == pytest.approx(717.5)
+    assert economics["c_direct_usd"] == pytest.approx(2.5)
+
+
 @pytest.mark.parametrize("path", ["/api/outcomes", "/api/outcomes.csv"])
 def test_outcomes_read_only_and_host_guard(httpd: FactoryDashboardServer, path: str) -> None:
     response, body = _request(httpd, path, method="OPTIONS")
@@ -594,6 +632,107 @@ def test_outcomes_distinguishes_empty_beads_from_failed_read(
         assert data["queue_aging"][0]["depth"] == 0
         assert data["utilization_history"][0]["ready_backlog"] == 0
         assert response.status == 200
+
+
+@pytest.mark.parametrize("returncode", [0, 1])
+def test_outcomes_preserves_pr_feed_coverage(
+    httpd: FactoryDashboardServer, monkeypatch: pytest.MonkeyPatch, returncode: int
+) -> None:
+    monkeypatch.setattr(server_module, "load_beads_via_bd", lambda *_: [])
+    monkeypatch.setattr(
+        httpd.app.pr_service,
+        "_runner",
+        lambda cmd, **_: subprocess.CompletedProcess(cmd, returncode, "[]", "private-stderr"),
+    )
+    _, snapshot = _request(httpd, "/api/snapshot")
+    available = returncode == 0
+    assert json.loads(snapshot)["prs"]["available"] is available
+
+    response, body = _request(httpd, "/api/outcomes")
+    assert response.status == 200 and b"private-stderr" not in body
+    data = json.loads(body)
+    part = ("alpha", "available", data)
+    fleet = _aggregate_outcomes([part])
+    assert fleet["workspaces"][0]["pr_feed_available"] is available
+    for result in (data, fleet):
+        assert result["pr_feed_available"] is available
+        assert result["scorecard"]["capacity"]["binding_constraint"] == (
+            "HEALTHY" if available else ""
+        )
+        assert result["economics"]["shipped_outcomes"] == 0
+        queues = {row["queue"]: row["depth"] for row in result["queue_aging"]}
+        if available:
+            assert queues["draft_hold"] == queues["human_review"] == 0
+        else:
+            assert queues == {}
+
+    if not available:
+        other = {
+            "pr_feed_available": True,
+            "scorecard": {"capacity": {"binding_constraint": "HEALTHY"}},
+            "queue_aging": [{"queue": "human_review", "depth": 1}],
+        }
+        parts = [part, ("beta", "available", other)]
+        incomplete = _aggregate_outcomes(parts)
+        assert incomplete["queue_aging"] == []
+        assert incomplete["scorecard"]["capacity"]["binding_constraint"] == ""
+
+        other["scorecard"]["capacity"]["binding_constraint"] = "HUMAN_BANDWIDTH_BOUND"
+        constrained = _aggregate_outcomes(parts)
+        assert constrained["scorecard"]["capacity"]["binding_constraint"] == "HUMAN_BANDWIDTH_BOUND"
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_outcomes_ignores_stale_drain_worker_counts(
+    httpd: FactoryDashboardServer,
+    config: DashboardConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    stale: bool,
+) -> None:
+    updated = dt.datetime.now(dt.UTC) - dt.timedelta(days=int(stale))
+    (config.state_dir / "drain-status.json").write_text(
+        json.dumps(
+            {
+                "state": "running",
+                "updated_utc": updated.isoformat(),
+                "workers_configured": 1,
+                "active_workers": {"builder-1": {"state": "building", "bead_id": "fd-active"}},
+            }
+        )
+    )
+    monkeypatch.setattr(
+        server_module,
+        "load_beads_via_bd",
+        lambda *_: [
+            {
+                "id": f"fd-ready-{n}",
+                "status": "open",
+                "issue_type": "task",
+                "labels": ["factory-ready"],
+            }
+            for n in range(3)
+        ],
+    )
+    _, snapshot = _request(httpd, "/api/snapshot")
+    assert json.loads(snapshot)["drain"]["stale"] is stale
+
+    response, body = _request(httpd, "/api/outcomes")
+    assert response.status == 200
+    data = json.loads(body)
+    assert data["utilization_slot_seconds"] == {
+        "busy": 0 if stale else 1,
+        "busy_observed": 0 if stale else 1,
+        "starved": 0,
+        "starvation_observed": 0 if stale else 1,
+    }
+    [latest] = data["utilization_history"]
+    assert latest["busy_util_pct"] == (None if stale else 100)
+    assert data["queue_aging"][0]["depth"] == 3
+    for result in (data, _aggregate_outcomes([("alpha", "available", data)])):
+        capacity = result["scorecard"]["capacity"]
+        assert capacity["busy_util_pct"] == (None if stale else 100)
+        assert capacity["starvation_pct"] == (None if stale else 0)
+        assert capacity["binding_constraint"] == ("" if stale else "CAPACITY_BOUND")
 
 
 def test_outcomes_window_uses_analytics_completion_time(

@@ -29,6 +29,7 @@ from factory_dashboard.models import (
 
 type JsonObject = dict[str, object]
 
+DRAIN_STALE_AFTER_S = 120.0
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _LOG_TIMESTAMP = re.compile(rb"^\[([0-9T:.+Z-]+)\]\s*")
 _WAVE_STOP = re.compile(rb"^STOP \((paused|budget_stop|circuit_breaker_stop)(?=[\s)])")
@@ -391,7 +392,7 @@ def read_drain_snapshot(
     *,
     now_utc: dt.datetime | None = None,
     pid_alive_fn: Callable[[int], bool] | None = None,
-    stale_after_s: float = 120.0,
+    stale_after_s: float = DRAIN_STALE_AFTER_S,
     max_recent_runs: int = 50,
 ) -> DrainSnapshot:
     """Read the current drain state and summarize its complete run history."""

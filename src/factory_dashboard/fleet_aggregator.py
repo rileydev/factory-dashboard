@@ -136,12 +136,14 @@ def _aggregate_outcomes(parts: list[tuple[str, str, dict[str, Any]]]) -> dict[st
     workspaces = []
     sources = []
     for slug, status, source in sorted(parts, key=lambda part: part[0]):
+        pr_available = source.get("pr_feed_available")
         workspaces.append(
             {
                 "slug": slug,
                 "status": status,
                 "scorecard": _dict(source.get("scorecard")),
                 "config_compliance": _dict(source.get("config_compliance")),
+                "pr_feed_available": pr_available if isinstance(pr_available, bool) else None,
             }
         )
         if status != "available":
@@ -154,6 +156,10 @@ def _aggregate_outcomes(parts: list[tuple[str, str, dict[str, Any]]]) -> dict[st
                 if isinstance(row, dict)
             )
     result["workspaces"] = workspaces
+    pr_coverage = [workspace["pr_feed_available"] for workspace in workspaces]
+    result["pr_feed_available"] = (
+        False if False in pr_coverage else True if pr_coverage and all(pr_coverage) else None
+    )
     if not sources:
         return result
 
@@ -216,9 +222,17 @@ def _aggregate_outcomes(parts: list[tuple[str, str, dict[str, Any]]]) -> dict[st
     )
 
     capacity = result["scorecard"]["capacity"]
-    rank = ("HUMAN_BANDWIDTH_BOUND", "CAPACITY_BOUND", "MEM_BOUND", "CI_MERGIFY_BOUND", "HEALTHY")
-    constraints = {_str(_dict(s.get("capacity")).get("binding_constraint")) for s, _ in scorecards}
-    capacity["binding_constraint"] = next((key for key in rank if key in constraints), "")
+    rank = ("HUMAN_BANDWIDTH_BOUND", "CAPACITY_BOUND", "MEM_BOUND", "CI_MERGIFY_BOUND")
+    constraints = {
+        _str(_dict(w["scorecard"].get("capacity")).get("binding_constraint"))
+        if w["status"] == "available" and w["pr_feed_available"] is not False
+        else ""
+        for w in workspaces
+    }
+    capacity["binding_constraint"] = next(
+        (key for key in rank if key in constraints),
+        "HEALTHY" if constraints == {"HEALTHY"} else "",
+    )
     convoys = result["convoys"]
     planned = sum(max(0, _int(c.get("planned_original"))) for c in convoys)
     if planned and not result["details_truncated"]:
@@ -265,11 +279,12 @@ def _aggregate_outcomes(parts: list[tuple[str, str, dict[str, Any]]]) -> dict[st
             for card, _ in scorecards
         )
     by_queue: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for source in sources:
-        for value in _list(source.get("queue_aging")):
-            row = _dict(value)
-            if name := _str(row.get("queue")):
-                by_queue[name].append(row)
+    if result["pr_feed_available"] is not False:
+        for source in sources:
+            for value in _list(source.get("queue_aging")):
+                row = _dict(value)
+                if name := _str(row.get("queue")):
+                    by_queue[name].append(row)
     for name, rows in by_queue.items():
         result["queue_aging"].append(
             {

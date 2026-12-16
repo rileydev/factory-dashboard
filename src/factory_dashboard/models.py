@@ -698,6 +698,7 @@ class OutcomesSnapshot(_Serializable):
     queue_aging: tuple[QueueAgingBucket, ...] = ()
     config_compliance: ConfigCompliance = field(default_factory=ConfigCompliance)
     wave_babysitting: WaveBabysittingStats = field(default_factory=WaveBabysittingStats)
+    pr_feed_available: bool | None = None
 
 
 # --- Panel 4: Live Log Stream ---

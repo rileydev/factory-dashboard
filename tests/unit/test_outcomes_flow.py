@@ -815,6 +815,18 @@ def test_fleet_utilization_uses_configured_capacity_and_handles_partial_counts()
     assert util.starvation_observed_slot_seconds == 4
 
 
+def test_fleet_utilization_excludes_sampling_gaps_and_unobserved_slots() -> None:
+    history = [
+        TelemetrySample(_ts(0), workers_busy=1, ready_backlog=0),
+        TelemetrySample(_ts(1), workers_busy=1, ready_backlog=0),
+        TelemetrySample(_ts(6), ready_backlog=0),
+        TelemetrySample(_ts(7), ready_backlog=0),
+    ]
+    util = compute_fleet_utilization(history, workers_configured=1, max_sample_gap_s=120)
+    assert (util.busy_slot_seconds, util.busy_observed_slot_seconds) == (60, 60)
+    assert (util.starved_slot_seconds, util.starvation_observed_slot_seconds) == (0, 60)
+
+
 def test_complete_utilization_samples_preserve_historical_capacity_after_resize() -> None:
     result = build_flow_capacity(
         [_bead(f"ready-{index}") for index in range(9)],

@@ -39,7 +39,11 @@ from factory_dashboard.analytics import (
     read_run_lines,
     scrub_text,
 )
-from factory_dashboard.drain_reader import read_drain_snapshot, read_wave_babysitting
+from factory_dashboard.drain_reader import (
+    DRAIN_STALE_AFTER_S,
+    read_drain_snapshot,
+    read_wave_babysitting,
+)
 from factory_dashboard.log_stream import (
     _NOT_FOUND,
     SSE_KEEPALIVE,
@@ -304,7 +308,8 @@ class DashboardApp:
     ) -> tuple[TelemetrySample, ...]:
         if any(sample.workers_busy is not None for sample in telemetry.history):
             return telemetry.history
-        slots = drain.workers_configured if drain.available and drain.state == "running" else 0
+        live = drain.available and drain.state == "running" and not drain.stale
+        slots = drain.workers_configured if live else 0
         throttled = sum(w.state in {"mem_throttled", "throttled"} for w in drain.active_workers)
         busy = sum(
             w.state not in {"", "idle", "idle_waiting", "stopped", "mem_throttled", "throttled"}
@@ -426,17 +431,25 @@ class DashboardApp:
             track_history=self._track_history,
             ci_queue_history=self._ci_queue_history,
         )
-        history = self._capacity_history(drain, flow.queue_aging[0].depth, telemetry)
-        util = compute_fleet_utilization(history, workers_configured=drain.workers_configured)
         ready, _, owner, ci, _, exhausted = flow.queue_aging
-        constraint = _binding_constraint(
-            ready,
-            owner,
-            ci,
-            exhausted,
-            drain.workers_configured,
-            drain.shepherd_workers,
-            util,
+        history = self._capacity_history(drain, ready.depth if feed.available else None, telemetry)
+        util = compute_fleet_utilization(
+            history,
+            workers_configured=drain.workers_configured,
+            max_sample_gap_s=DRAIN_STALE_AFTER_S,
+        )
+        constraint = (
+            _binding_constraint(
+                ready,
+                owner,
+                ci,
+                exhausted,
+                drain.workers_configured,
+                drain.shepherd_workers,
+                util,
+            )
+            if feed.available and drain.available and not drain.stale
+            else ""
         )
         self._track_history = flow.track_history
         if feed.available:
@@ -456,6 +469,7 @@ class DashboardApp:
                 host_monthly_cost_usd=cfg.host_monthly_cost_usd,
                 workspace_share=1.0,
                 window_hours=_OUTCOME_WINDOW.total_seconds() / 3600,
+                active_wall_s=_occupied_run_seconds(raw, start, now),
             )
         cash_observed = bool(records) or infra is not None
         econ = build_outcomes_econ(
@@ -612,9 +626,10 @@ class DashboardApp:
             stage_funnel=stages,
             outcomes=tuple(outcomes),
             convoys=convoys,
-            queue_aging=flow.queue_aging,
+            queue_aging=flow.queue_aging if feed.available else (),
             config_compliance=audit,
             wave_babysitting=read_wave_babysitting(cfg.state_dir, start_utc=start, end_utc=now),
+            pr_feed_available=feed.available,
         ).to_dict()
         data.update(
             utilization_history=[_utilization_sample(s, drain.workers_configured) for s in history],
@@ -855,6 +870,31 @@ def scrub_outcomes(value: Any, *, scrub: Callable[[str], str] = _scrub_outcomes_
 def _in_window(value: object, start: dt.datetime, now: dt.datetime) -> bool:
     ts = _parse_ts(_text(value))
     return ts is not None and start <= ts <= now
+
+
+def _occupied_run_seconds(
+    rows: Iterable[dict[str, object]], start: dt.datetime, now: dt.datetime
+) -> float:
+    """Measure the union of logged run intervals inside the host billing window."""
+    window_start, window_end = start.timestamp(), now.timestamp()
+    intervals = []
+    for row in rows:
+        completed, _ = _run_completion(row)
+        wall_s = _number(row.get("wall_s"))
+        if completed is None or wall_s is None or wall_s <= 0:
+            continue
+        end = completed.timestamp()
+        begin, end = max(end - wall_s, window_start), min(end, window_end)
+        if begin < end:
+            intervals.append((begin, end))
+
+    occupied = 0.0
+    covered_until = window_start
+    for begin, end in sorted(intervals):
+        if end > covered_until:
+            occupied += end - max(begin, covered_until)
+            covered_until = end
+    return occupied
 
 
 def _outcome_run(row: dict[str, object]) -> RunRecord:

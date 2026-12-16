@@ -1000,6 +1000,7 @@
         var reporting = coverage.filter(function (w) { return w.status === "available"; }).length;
         var detail = [(data.window_days || 30) + "-day outcome window"];
         if (coverage.length) { detail.push(reporting + " of " + coverage.length + " workspaces reporting"); }
+        if (data.pr_feed_available === false) { detail.push("Live queue coverage incomplete · PR feed unavailable"); }
         if (data.details_truncated) { detail.push("Workspace detail limited on the JSON feed"); }
         if (data.error || data.discovery_error) { detail.push(data.error || data.discovery_error); }
         $("outcomes-status").textContent = detail.join(" · ");
