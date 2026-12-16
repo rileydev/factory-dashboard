@@ -268,13 +268,16 @@ class H(http.server.BaseHTTPRequestHandler):
                 self._send(200, ct, f.read_bytes())
             else:
                 self._send(404, "text/plain", b"not found")
-        elif path == "/api/fleet/snapshot":
+        elif path in ("/api/fleet/snapshot", "/api/fleet/overview"):
             self._send(200, "application/json", json.dumps(SNAPSHOT).encode())
         elif path.endswith("/reviews"):
             self._send(200, "application/json", json.dumps(REVIEWS).encode())
-        elif "/logs/stream" in path:
+        elif path == "/api/fleet/events" or "/logs/stream" in path:
             self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.send_header("Cache-Control", "no-cache"); self.end_headers()
-            self.wfile.write(b": keepalive\n\n")
+            if path == "/api/fleet/events":
+                self.wfile.write(("event: overview\ndata: " + json.dumps(SNAPSHOT) + "\n\n").encode())
+            else:
+                self.wfile.write(b": keepalive\n\n")
         elif path.endswith("/logs"):
             self._send(200, "application/json", json.dumps(LOGS).encode())
         else:
