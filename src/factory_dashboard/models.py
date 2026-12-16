@@ -347,6 +347,7 @@ class SystemTelemetry(_Serializable):
     disk_pressure: bool = False
     history: tuple[TelemetrySample, ...] = ()
     shared_disk_mounts: dict[str, str] = field(default_factory=dict)
+    workspace_disk_path: str = ""
 
 
 @dataclass(frozen=True)

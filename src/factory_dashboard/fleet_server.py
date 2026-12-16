@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
+import io
 import json
 import mimetypes
 import os
@@ -16,7 +18,7 @@ from http.client import HTTPConnection, HTTPResponse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Protocol, cast
-from urllib.parse import quote, unquote
+from urllib.parse import parse_qs, quote, unquote
 from urllib.request import HTTPHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
 from factory_dashboard import __version__
@@ -31,7 +33,12 @@ from factory_dashboard.fleet_proxy import (
     strip_upstream_headers,
 )
 from factory_dashboard.log_stream import SSE_KEEPALIVE, format_sse_event
-from factory_dashboard.models import FLEET_SCHEMA_VERSION, DashboardConfig, FleetOverviewSnapshot
+from factory_dashboard.models import (
+    FLEET_SCHEMA_VERSION,
+    DashboardConfig,
+    FleetAnalyticsSnapshot,
+    FleetOverviewSnapshot,
+)
 from factory_dashboard.security import (
     SECURITY_HEADERS,
     build_security_policy,
@@ -39,7 +46,7 @@ from factory_dashboard.security import (
     rewrite_location_header,
     validate_host_headers,
 )
-from factory_dashboard.telemetry import scrub_secret
+from factory_dashboard.telemetry import HostTelemetrySampler, scrub_secret
 
 _ALLOWED_METHODS = ("GET", "HEAD", "OPTIONS")
 _ALLOW = ", ".join(_ALLOWED_METHODS)
@@ -47,6 +54,86 @@ _PLACEHOLDER = b"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="color-scheme" content="dark">
 <title>Fleet Mission Control</title></head><body><h1>Fleet Mission Control</h1>
 <p><a href="{{BASE_PATH}}/api/fleet/overview">Fleet overview (JSON)</a></p></body></html>"""
+_CSV_VIEWS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "projects": (
+        "projects",
+        (
+            "slug",
+            "repo_slug",
+            "total_tasks",
+            "merged_tasks",
+            "total_wall_s",
+            "raw_cost_usd",
+            "attributed_cost_usd",
+            "litellm_spend_usd",
+            "cost_per_merged_task_usd",
+        ),
+    ),
+    "tasks": (
+        "tasks",
+        (
+            "project_slug",
+            "bead_id",
+            "title",
+            "live_status",
+            "epic_id",
+            "lane",
+            "attempts",
+            "merged",
+            "first_try_merged",
+            "total_wall_s",
+            "raw_cost_usd",
+            "attributed_cost_usd",
+            "pr_url",
+            "merge_sha",
+            "first_ts_utc",
+            "last_ts_utc",
+        ),
+    ),
+    "epics": (
+        "epics",
+        (
+            "project_slug",
+            "epic_id",
+            "title",
+            "status",
+            "total_tasks",
+            "merged_tasks",
+            "total_attempts",
+            "total_wall_s",
+            "raw_cost_usd",
+            "attributed_cost_usd",
+            "cost_per_merged_task_usd",
+        ),
+    ),
+}
+for _view in ("hourly", "daily", "monthly"):
+    _CSV_VIEWS[_view] = (
+        _view,
+        ("bucket", "runs", "merged_runs", "wall_s", "raw_cost_usd", "attributed_cost_usd"),
+    )
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "＝", "＋", "－", "＠")
+
+
+def _csv_cell(value: Any) -> Any:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        if value.startswith(("\t", "\r", "\n")) or value.lstrip().startswith(_FORMULA_PREFIXES):
+            return "'" + value
+    return value
+
+
+def fleet_analytics_csv(analytics: dict[str, Any], view: str) -> str:
+    """Render one analytics view as formula-safe CSV."""
+    key, columns = _CSV_VIEWS[view]
+    out = io.StringIO()
+    # Both CR and LF inside fields must be quoted by the CSV writer.
+    writer = csv.writer(out)
+    writer.writerow(columns)
+    for row in analytics.get(key) or []:
+        writer.writerow([_csv_cell(row.get(column)) for column in columns])
+    return out.getvalue()
 
 
 def _scrub_overview_strings(value: Any, token: str) -> Any:
@@ -140,8 +227,18 @@ class _UpstreamHandler(HTTPHandler, HTTPSHandler):
 class FleetApp:
     """Own fleet data sources and the connection limit shared by both SSE routes."""
 
-    def __init__(self, config: DashboardConfig, *, static_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        config: DashboardConfig,
+        *,
+        static_dir: Path | None = None,
+        host_telemetry: bool = True,
+        host_sampler: HostTelemetrySampler | None = None,
+    ) -> None:
         self.config = config
+        if host_telemetry and host_sampler is None:
+            host_sampler = HostTelemetrySampler()
+        self.host_sampler = host_sampler if host_telemetry else None
         self.policy = build_security_policy(config)
         self.discovery = FleetDiscoveryService(
             coder_url=config.coder_url,
@@ -159,6 +256,7 @@ class FleetApp:
             cache_ttl_s=config.fleet_cache_ttl_s,
             request_timeout_s=config.fleet_request_timeout_s,
             max_workers=config.fleet_max_workers,
+            host_sampler=self.host_sampler.sample if self.host_sampler is not None else None,
         )
         self._log_stream = threading.local()
         opener = build_opener(
@@ -227,6 +325,12 @@ class FleetApp:
         if env_token:
             return _scrub_overview_strings(data, env_token)
         return data
+
+    def _analytics_data(self) -> dict[str, Any]:
+        analytics = self._overview_data().get("analytics")
+        if not isinstance(analytics, dict):
+            analytics = FleetAnalyticsSnapshot().to_dict()
+        return analytics
 
     def _overview_events(self) -> Iterator[bytes]:
         previous_digest = b""
@@ -397,6 +501,10 @@ class _FleetHandler(BaseHTTPRequestHandler):
             )
         elif path == "/api/fleet/overview":
             self._json(self._app._overview_data())
+        elif path == "/api/fleet/analytics":
+            self._json(self._app._analytics_data())
+        elif path == "/api/fleet/analytics.csv":
+            self._analytics_csv(query)
         elif path == "/api/fleet/events":
             self._serve_stream()
         elif path.startswith("/api/fleet/"):
@@ -405,6 +513,27 @@ class _FleetHandler(BaseHTTPRequestHandler):
             self._not_found()
 
     do_HEAD = do_GET
+
+    def _analytics_csv(self, query: str) -> None:
+        views = parse_qs(query, keep_blank_values=True).get("view", ["projects"])
+        if len(views) != 1 or views[0] not in _CSV_VIEWS:
+            self._problem(
+                400,
+                "invalid_view",
+                "view must be one of: " + ", ".join(_CSV_VIEWS) + ".",
+            )
+            return
+        view = views[0]
+        body = fleet_analytics_csv(self._app._analytics_data(), view).encode("utf-8")
+        self._send_body(
+            200,
+            "text/csv; charset=utf-8",
+            body,
+            headers=(
+                ("Content-Disposition", f'attachment; filename="fleet-analytics-{view}.csv"'),
+                ("Cache-Control", "no-store"),
+            ),
+        )
 
     def _proxy(self, path: str, query: str) -> None:
         try:

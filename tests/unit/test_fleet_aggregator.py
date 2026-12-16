@@ -736,6 +736,26 @@ def test_disk_extraction_and_hotspots() -> None:
     assert o.aggregates.hotspots == ("m", "a", "b")
 
 
+def test_workspace_disk_readings_and_alert_use_the_same_mount() -> None:
+    tel = {
+        "workspace_disk_path": "/repo",
+        "disks": [
+            {"mount": "/", "used_pct": 99.0, "free_gb": 1.0, "low_disk": True},
+            {"mount": "/repo", "used_pct": 40.0, "free_gb": 60.0, "low_disk": False},
+        ],
+        "disk_pressure": True,
+    }
+    summary, alerts = parse_workspace_snapshot(tgt("a"), snap(telemetry=tel), checked_utc="t")
+    assert (summary.disk_used_pct, summary.disk_free_gb, summary.disk_pressure) == (40, 60, False)
+    assert not alerts
+
+    tel["workspace_disk_path"] = "/missing"
+    summary, alerts = parse_workspace_snapshot(tgt("a"), snap(telemetry=tel), checked_utc="t")
+    assert summary.disk_used_pct is None and summary.disk_free_gb is None
+    assert not summary.disk_pressure
+    assert not alerts
+
+
 def test_previews_bounded_and_scrubbed() -> None:
     workers = [
         {"worker_id": f"w{i}", "state": "building", "bead_id": f"b{i}", "elapsed_s": float(i)}

@@ -634,6 +634,14 @@ def test_service_warm_prime_delegates(tmp_path: Path) -> None:
     thread.join(2)
 
 
+def test_service_samples_the_repository_filesystem(tmp_path: Path) -> None:
+    sample = TelemetryService(tmp_path).get_system_telemetry()
+
+    assert sample.workspace_disk_path == str(tmp_path)
+    assert sample.disks[0].mount == sample.workspace_disk_path
+    assert sample.disks[0].used_pct is not None
+
+
 def test_concurrent_sample_thread_safety(tmp_path: Path) -> None:
     root = _cgroup(tmp_path, 1_000_000)
     s = CgroupTelemetrySampler(root, tmp_path / "none")

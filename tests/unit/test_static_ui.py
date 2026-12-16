@@ -117,7 +117,7 @@ def test_index_panel5_link_and_controls() -> None:
 def test_app_js_sampling_fallback_and_hostname_header() -> None:
     js = _read("app.js")
     assert "sampling…" in js
-    assert "t.cpu_pct === null || t.cpu_pct === undefined" in js
+    assert "Number.isFinite(t.cpu_pct)" in js
     assert 'ws.workspace_name || ws.hostname || "?"' in js
     for sink in UNSAFE_SINKS:
         assert sink not in js
