@@ -1,0 +1,680 @@
+"""Loopback integration tests for the dashboard's HTTP and SSE interfaces."""
+
+from __future__ import annotations
+
+import itertools
+import json
+import os
+import socket
+import subprocess
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import replace
+from http.client import HTTPConnection, HTTPResponse
+from pathlib import Path
+
+import pytest
+
+from factory_dashboard import __version__
+from factory_dashboard import server as server_module
+from factory_dashboard.log_stream import SSE_KEEPALIVE
+from factory_dashboard.models import (
+    SNAPSHOT_SCHEMA_VERSION,
+    BeadsBacklog,
+    BudgetSnapshot,
+    DashboardConfig,
+    DrainSnapshot,
+    SystemTelemetry,
+    utc_now,
+)
+from factory_dashboard.pr_reviews import PRReviewsService
+from factory_dashboard.security import SECURITY_HEADERS
+from factory_dashboard.server import DashboardApp, FactoryDashboardServer, create_server
+from factory_dashboard.telemetry import TelemetryService
+
+_PREFIX = "/@owner/workspace.main/apps/factory-dashboard"
+_EXTERNAL = "dashboard.example.test"
+_ALLOW = "GET, HEAD, OPTIONS"
+
+
+class _TelemetrySource(TelemetryService):
+    def __init__(self, repo_dir: Path) -> None:
+        super().__init__(repo_dir)
+        self.cpu_pct = 12.5
+        self._sample = itertools.count()
+
+    def get_beads_backlog(self) -> BeadsBacklog:
+        return BeadsBacklog(available=True, ready=3, factory_ready=2)
+
+    def get_budget(self) -> BudgetSnapshot:
+        return BudgetSnapshot(available=True, spend_usd=2.0, max_budget_usd=10.0)
+
+    def get_system_telemetry(self) -> SystemTelemetry:
+        return SystemTelemetry(
+            available=True, cpu_pct=self.cpu_pct, checked_utc=f"sample-{next(self._sample)}"
+        )
+
+
+@pytest.fixture
+def config(tmp_path: Path) -> DashboardConfig:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    (state_dir / "drain-status.json").write_text(
+        json.dumps({"state": "running", "updated_utc": utc_now(), "workers_configured": 4}),
+        encoding="utf-8",
+    )
+    return DashboardConfig(
+        host="127.0.0.1",
+        port=0,
+        state_dir=state_dir,
+        repo_dir=tmp_path,
+        repo_slug="rileydev/factory-dashboard",
+        supervisor_toml=tmp_path / "supervisor.toml",
+        base_path="/configured",
+        allowed_hosts=(_EXTERNAL,),
+        workspace_id="workspace-id",
+        workspace_name="workspace",
+        workspace_owner="owner",
+        max_sse_clients=1,
+        sse_poll_interval_s=0.02,
+    )
+
+
+def _pr_runner(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+    payload = [{"number": 7, "title": "Dashboard", "headRefName": "hta/gc/fd-07"}]
+    return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
+
+
+@pytest.fixture
+def app(config: DashboardConfig, tmp_path: Path) -> DashboardApp:
+    static_dir = tmp_path / "static"
+    static_dir.mkdir()
+    (static_dir / "index.html").write_text(
+        '<script>window.__BASE_PATH__ = "{{BASE_PATH}}";</script>', encoding="utf-8"
+    )
+    (static_dir / "app.js").write_text("window.ready = true;\n", encoding="utf-8")
+    return DashboardApp(
+        config,
+        pr_service=PRReviewsService(config.state_dir, config.repo_slug, runner=_pr_runner),
+        telemetry_service=_TelemetrySource(config.repo_dir),
+        static_dir=static_dir,
+    )
+
+
+@contextmanager
+def _running_server(
+    config: DashboardConfig, app: DashboardApp | None = None
+) -> Iterator[FactoryDashboardServer]:
+    with create_server(config, app=app) as httpd:
+        thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        try:
+            yield httpd
+        finally:
+            httpd.shutdown()
+            thread.join(timeout=2)
+            assert not thread.is_alive()
+
+
+@pytest.fixture
+def httpd(config: DashboardConfig, app: DashboardApp) -> Iterator[FactoryDashboardServer]:
+    with _running_server(config, app) as server:
+        yield server
+
+
+def _connect(httpd: FactoryDashboardServer) -> HTTPConnection:
+    return HTTPConnection("127.0.0.1", httpd.server_port, timeout=2)
+
+
+@contextmanager
+def _open_response(
+    httpd: FactoryDashboardServer,
+    path: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+) -> Iterator[HTTPResponse]:
+    connection = _connect(httpd)
+    try:
+        connection.request(method, path, headers=headers or {})
+        with connection.getresponse() as response:
+            yield response
+    finally:
+        connection.close()
+
+
+def _request(
+    httpd: FactoryDashboardServer,
+    path: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+) -> tuple[HTTPResponse, bytes]:
+    with _open_response(httpd, path, method=method, headers=headers) as response:
+        return response, response.read()
+
+
+def _assert_security_headers(response: HTTPResponse) -> None:
+    for header, value in SECURITY_HEADERS.items():
+        assert response.getheader(header) == value
+
+
+def _assert_problem(response: HTTPResponse, body: bytes, status: int, problem_type: str) -> None:
+    assert response.status == status
+    assert response.getheader("Content-Type") == "application/problem+json"
+    problem = json.loads(body)
+    assert problem["type"] == problem_type
+    assert problem["status"] == status
+    assert problem["title"] and problem["detail"]
+    _assert_security_headers(response)
+
+
+def _assert_sse(response: HTTPResponse) -> None:
+    assert response.status == 200
+    assert response.getheader("Content-Type") == "text/event-stream"
+    assert response.getheader("Cache-Control") == "no-cache"
+    assert response.getheader("X-Accel-Buffering") == "no"
+    assert response.getheader("Content-Length") is None
+    _assert_security_headers(response)
+
+
+def _frame(response: HTTPResponse) -> bytes:
+    parts = []
+    while True:
+        line = response.readline()
+        assert line, "Stream closed before the end of the SSE frame"
+        parts.append(line)
+        if line == b"\n":
+            return b"".join(parts)
+
+
+def _event(
+    response: HTTPResponse, kind: str, *, skip_keepalives: bool = False
+) -> tuple[str | None, dict[str, object]]:
+    deadline = time.monotonic() + 2
+    frame = _frame(response)
+    while skip_keepalives and frame == SSE_KEEPALIVE and time.monotonic() < deadline:
+        frame = _frame(response)
+    lines = frame.splitlines()
+    event_id = lines.pop(0)[4:].decode() if lines[0].startswith(b"id: ") else None
+    assert lines[0] == f"event: {kind}".encode()
+    assert lines[1].startswith(b"data: ")
+    assert lines[2:] == [b""]
+    return event_id, json.loads(lines[1][6:])
+
+
+def _log(message: str, bead: str = "fd-07") -> bytes:
+    return f"[2026-12-15T23:38:00Z] [{bead}] {message}\n".encode()
+
+
+def test_health_head_and_options(httpd: FactoryDashboardServer) -> None:
+    response, body = _request(httpd, "/api/health")
+    assert response.status == 200
+    assert response.getheader("Content-Type") == "application/json"
+    assert int(response.getheader("Content-Length", "")) == len(body)
+    assert json.loads(body) == {
+        "ok": True,
+        "version": __version__,
+        "schema_version": SNAPSHOT_SCHEMA_VERSION,
+    }
+    _assert_security_headers(response)
+
+    response, head_body = _request(httpd, "/api/health", method="HEAD")
+    assert response.status == 200
+    assert int(response.getheader("Content-Length", "")) == len(body)
+    assert head_body == b""
+    _assert_security_headers(response)
+
+    response, body = _request(httpd, "/api/health", method="OPTIONS")
+    assert response.status == 204
+    assert response.getheader("Allow") == _ALLOW
+    assert body == b""
+    _assert_security_headers(response)
+
+
+def test_snapshot_assembles_all_sections(
+    httpd: FactoryDashboardServer, config: DashboardConfig
+) -> None:
+    response, body = _request(httpd, "/api/snapshot")
+    assert response.status == 200
+    snapshot = json.loads(body)
+    assert snapshot["schema_version"] == SNAPSHOT_SCHEMA_VERSION
+    assert snapshot["generated_utc"].endswith("Z")
+    assert snapshot["workspace"] == {
+        "workspace_id": "workspace-id",
+        "workspace_name": "workspace",
+        "owner": "owner",
+        "hostname": socket.gethostname(),
+        "repo_slug": config.repo_slug,
+        "state_dir": str(config.state_dir),
+    }
+    for section in ("drain", "prs", "beads", "budget", "telemetry"):
+        assert snapshot[section]["available"] is True
+    assert snapshot["drain"]["state"] == "running"
+    assert snapshot["drain"]["workers_configured"] == 4
+    assert snapshot["prs"]["prs"][0]["bead_id"] == "fd-07"
+    assert snapshot["beads"]["factory_ready"] == 2
+    assert snapshot["budget"]["spend_usd"] == 2.0
+    assert snapshot["telemetry"]["cpu_pct"] == 12.5
+
+
+@pytest.mark.parametrize(
+    ("broken_section", "method"),
+    [
+        ("drain", "read_drain_snapshot"),
+        ("prs", "get_snapshot"),
+        ("beads", "get_beads_backlog"),
+        ("budget", "get_budget"),
+        ("telemetry", "get_system_telemetry"),
+    ],
+)
+def test_snapshot_isolates_collector_failures(
+    httpd: FactoryDashboardServer,
+    app: DashboardApp,
+    monkeypatch: pytest.MonkeyPatch,
+    broken_section: str,
+    method: str,
+) -> None:
+    def fail(*_: object) -> None:
+        raise RuntimeError("private collector diagnostics")
+
+    source = {"drain": server_module, "prs": app.pr_service}.get(
+        broken_section, app.telemetry_service
+    )
+    monkeypatch.setattr(source, method, fail)
+    response, body = _request(httpd, "/api/snapshot")
+    assert response.status == 200
+    assert b"private collector diagnostics" not in body
+    snapshot = json.loads(body)
+    for section in ("drain", "prs", "beads", "budget", "telemetry"):
+        if section == broken_section:
+            assert snapshot[section]["available"] is False
+            assert snapshot[section]["error"]
+        else:
+            assert snapshot[section]["available"] is True
+
+
+def test_reviews_index_and_artifacts(
+    httpd: FactoryDashboardServer, config: DashboardConfig
+) -> None:
+    review_dir = config.state_dir / "reviews" / "fd-07"
+    review_dir.mkdir(parents=True)
+    (review_dir / "round-1-chair1-astra.md").write_text(
+        "# Review\n- Verdict: APPROVE\n\nReady for merge.\n", encoding="utf-8"
+    )
+    response, body = _request(httpd, "/api/reviews")
+    assert response.status == 200
+    index = json.loads(body)
+    assert list(index) == ["fd-07"]
+    summary = index["fd-07"][0]
+    assert summary["round_num"] == 1
+    assert summary["verdict"] == "APPROVE"
+
+    response, body = _request(httpd, "/api/reviews/fd%2D07")
+    assert response.status == 200
+    assert json.loads(body) == [{"summary": summary, "body_md": "Ready for merge."}]
+
+    response, body = _request(httpd, "/api/reviews/fd-08")
+    _assert_problem(response, body, 404, "not_found")
+
+
+@pytest.mark.parametrize("bead_id", ["", "%2e%2e", "fd-07%2f..", "a%20b"])
+def test_invalid_review_id(httpd: FactoryDashboardServer, bead_id: str) -> None:
+    response, body = _request(httpd, f"/api/reviews/{bead_id}")
+    _assert_problem(response, body, 400, "invalid_bead_id")
+
+
+def test_log_tail_and_cursor_delta(httpd: FactoryDashboardServer, config: DashboardConfig) -> None:
+    path = config.state_dir / "drain.log"
+    initial = _log("warning from naïve retry") + _log("other warning", "fd-08") + _log("error")
+    path.write_bytes(initial)
+    response, body = _request(httpd, "/api/logs?lines=1&bead=fd-07&level=warn&cursor=")
+    assert response.status == 200
+    tail = json.loads(body)
+    assert tail["available"] is True
+    assert tail["next_offset"] == len(initial)
+    assert [entry["message"] for entry in tail["entries"]] == ["[fd-07] warning from naïve retry"]
+
+    appended = _log("retry again")
+    with path.open("ab") as log:
+        log.write(appended + b"[incomplete")
+    response, body = _request(httpd, f"/api/logs?cursor={tail['next_offset']}&level=WARN")
+    assert response.status == 200
+    delta = json.loads(body)
+    assert [entry["message"] for entry in delta["entries"]] == ["[fd-07] retry again"]
+    assert delta["next_offset"] == len(initial + appended)
+
+    response, body = _request(httpd, "/api/logs?lines=bad&cursor=bad")
+    assert response.status == 200
+    assert len(json.loads(body)["entries"]) == 5
+
+
+def test_log_stream_tail_incremental_and_resume(
+    httpd: FactoryDashboardServer, config: DashboardConfig
+) -> None:
+    path = config.state_dir / "drain.log"
+    initial = _log("warning 1") + _log("warning 2 café") + _log("warning 3") + _log("normal")
+    path.write_bytes(initial)
+    url = "/api/logs/stream?lines=2&bead=fd-07&level=WARN"
+    with _open_response(httpd, url) as stream:
+        _assert_sse(stream)
+        first_id, first = _event(stream, "log")
+        assert first_id is None
+        assert first["message"] == "[fd-07] warning 2 café"
+        checkpoint, second = _event(stream, "log")
+        assert checkpoint == str(len(initial))
+        assert second["message"] == "[fd-07] warning 3"
+        assert _frame(stream) == SSE_KEEPALIVE
+
+        appended = _log("warning 4", "fd-99") + _log("warning 5")
+        with path.open("ab") as log:
+            log.write(appended[:-1])
+        assert _frame(stream) == SSE_KEEPALIVE
+        with path.open("ab") as log:
+            log.write(b"\n")
+        event_id, update = _event(stream, "log", skip_keepalives=True)
+        assert update["message"] == "[fd-07] warning 5"
+        assert event_id == str(len(initial + appended))
+
+    assert checkpoint is not None
+    latest = _log("warning 6")
+    with path.open("ab") as log:
+        log.write(latest)
+    with _open_available_stream(
+        httpd, url.replace("lines=2", "lines=1"), headers={"Last-Event-ID": checkpoint}
+    ) as stream:
+        _assert_sse(stream)
+        first_id, first = _event(stream, "log")
+        last_id, last = _event(stream, "log")
+        assert first_id is None
+        assert first["message"] == "[fd-07] warning 5"
+        assert last_id == str(len(initial + appended + latest))
+        assert last["message"] == "[fd-07] warning 6"
+
+
+def test_log_stream_initial_tail_waits_for_complete_record(
+    httpd: FactoryDashboardServer, config: DashboardConfig
+) -> None:
+    path = config.state_dir / "drain.log"
+    initial = _log("warning before pending record") + _log("normal")
+    pending = _log("warning from café")
+    split = pending.index("é".encode()) + 1
+    path.write_bytes(initial + pending[:split])
+
+    with _open_response(httpd, "/api/logs/stream?lines=1&bead=fd-07&level=WARN") as stream:
+        checkpoint, entry = _event(stream, "log")
+        assert entry["message"] == "[fd-07] warning before pending record"
+        assert checkpoint == str(len(initial))
+        assert _frame(stream) == SSE_KEEPALIVE
+
+        with path.open("ab") as log:
+            log.write(pending[split:])
+        checkpoint, entry = _event(stream, "log", skip_keepalives=True)
+        assert entry["message"] == "[fd-07] warning from café"
+        assert checkpoint == str(len(initial + pending))
+        assert _frame(stream) == SSE_KEEPALIVE
+
+
+@pytest.mark.parametrize("start_mid_record", [False, True], ids=["delta", "tail"])
+def test_log_stream_recovers_after_oversized_record(
+    httpd: FactoryDashboardServer, config: DashboardConfig, start_mid_record: bool
+) -> None:
+    path = config.state_dir / "drain.log"
+    initial = _log("before oversized record")
+    oversized = _log("x" * (768 * 1024))
+    following = _log("after oversized record")
+    path.write_bytes(initial + (oversized[:-1] if start_mid_record else b""))
+
+    with _open_response(httpd, "/api/logs/stream") as stream:
+        if not start_mid_record:
+            checkpoint, entry = _event(stream, "log")
+            assert entry["message"] == "[fd-07] before oversized record"
+            assert checkpoint == str(len(initial))
+            with path.open("ab") as log:
+                log.write(oversized[:-1])
+        assert _frame(stream) == SSE_KEEPALIVE
+
+        with path.open("ab") as log:
+            log.write(b"\n" + following)
+        checkpoint, entry = _event(stream, "log", skip_keepalives=True)
+        assert entry["message"] == "[fd-07] after oversized record"
+        assert checkpoint == str(len(initial + oversized + following))
+        assert _frame(stream) == SSE_KEEPALIVE
+
+
+@contextmanager
+def _open_available_stream(
+    httpd: FactoryDashboardServer, path: str, *, headers: dict[str, str] | None = None
+) -> Iterator[HTTPResponse]:
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        with _open_response(httpd, path, headers=headers) as response:
+            if response.status == 200:
+                yield response
+                return
+            _assert_problem(response, response.read(), 503, "sse_unavailable")
+        time.sleep(0.01)
+    pytest.fail("Disconnected stream did not release its slot")
+
+
+def test_log_stream_recovers_when_missing_log_appears(
+    httpd: FactoryDashboardServer, config: DashboardConfig
+) -> None:
+    with _open_response(httpd, "/api/logs/stream", headers={"Last-Event-ID": "0"}) as stream:
+        _assert_sse(stream)
+        assert _frame(stream) == SSE_KEEPALIVE
+        data = _log("new file")
+        (config.state_dir / "drain.log").write_bytes(data)
+        event_id, update = _event(stream, "log", skip_keepalives=True)
+        assert event_id == str(len(data))
+        assert update["message"] == "[fd-07] new file"
+
+
+def test_log_stream_reads_all_records_from_new_log(
+    httpd: FactoryDashboardServer, config: DashboardConfig
+) -> None:
+    messages = ("first record", "second record", "third record")
+    data = b"".join(_log(message) for message in messages)
+
+    with _open_response(httpd, "/api/logs/stream?lines=1") as stream:
+        _assert_sse(stream)
+        assert _frame(stream) == SSE_KEEPALIVE
+        pending = config.state_dir / "drain.log.pending"
+        pending.write_bytes(data)
+        pending.replace(config.state_dir / "drain.log")
+
+        for message, checkpoint in zip(messages, (None, None, str(len(data))), strict=True):
+            event_id, entry = _event(stream, "log", skip_keepalives=True)
+            assert entry["message"] == f"[fd-07] {message}"
+            assert event_id == checkpoint
+        assert _frame(stream) == SSE_KEEPALIVE
+
+
+def test_snapshot_events_deduplicate_and_emit_changes(
+    httpd: FactoryDashboardServer, app: DashboardApp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = itertools.count()
+    monkeypatch.setattr(server_module, "utc_now", lambda: f"snapshot-{next(clock)}")
+    telemetry = app.telemetry_service
+    assert isinstance(telemetry, _TelemetrySource)
+    with _open_response(httpd, "/api/events") as stream:
+        _assert_sse(stream)
+        _, initial = _event(stream, "snapshot")
+        assert initial["generated_utc"] == "snapshot-0"
+        assert _frame(stream) == SSE_KEEPALIVE
+
+        telemetry.cpu_pct = 25.0
+        _, snapshot = _event(stream, "snapshot", skip_keepalives=True)
+        assert snapshot["generated_utc"] != initial["generated_utc"]
+        assert isinstance(snapshot["telemetry"], dict)
+        assert snapshot["telemetry"]["cpu_pct"] == 25.0
+
+
+def test_sse_limits_shared_between_endpoints_and_released(httpd: FactoryDashboardServer) -> None:
+    with _open_response(httpd, "/api/events") as stream:
+        _assert_sse(stream)
+        _event(stream, "snapshot")
+        for path in ("/api/events", "/api/logs/stream"):
+            response, body = _request(httpd, path)
+            _assert_problem(response, body, 503, "sse_unavailable")
+        response, body = _request(httpd, "/api/logs/stream", method="HEAD")
+        _assert_sse(response)
+        assert body == b""
+    with _open_available_stream(httpd, "/api/logs/stream") as stream:
+        _assert_sse(stream)
+        assert _frame(stream) == SSE_KEEPALIVE
+
+
+def test_shutdown_wakes_sleeping_sse_client(config: DashboardConfig, app: DashboardApp) -> None:
+    config = replace(config, sse_poll_interval_s=60.0)
+    app = DashboardApp(config, app.pr_service, app.telemetry_service, app.static_dir)
+    with _running_server(config, app) as httpd, _open_response(httpd, "/api/events") as stream:
+        _assert_sse(stream)
+        _event(stream, "snapshot")
+        httpd.shutdown()
+        assert app.shutdown_event.is_set()
+        assert stream.read() == b""
+
+
+def test_shutdown_closes_sse_connection_during_collection(
+    httpd: FactoryDashboardServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    collecting = threading.Event()
+    release = threading.Event()
+
+    def paused_drain(_: Path) -> DrainSnapshot:
+        collecting.set()
+        release.wait()
+        return DrainSnapshot()
+
+    monkeypatch.setattr(server_module, "read_drain_snapshot", paused_drain)
+    try:
+        with _open_response(httpd, "/api/events") as stream:
+            _assert_sse(stream)
+            assert collecting.wait(timeout=2)
+            httpd.shutdown()
+            assert stream.read() == b""
+    finally:
+        release.set()
+
+
+def test_proxy_base_path_for_stripped_and_forwarded_requests(httpd: FactoryDashboardServer) -> None:
+    response, body = _request(httpd, "/", headers={"X-Forwarded-Prefix": _PREFIX})
+    assert response.status == 200
+    assert b'window.__BASE_PATH__ = ""' in body
+
+    headers = {"Host": _EXTERNAL, "X-Forwarded-Prefix": _PREFIX}
+    for path in ("/", f"{_PREFIX}/"):
+        response, body = _request(httpd, path, headers=headers)
+        assert response.status == 200
+        assert f'window.__BASE_PATH__ = "{_PREFIX}"'.encode() in body
+        assert b"{{BASE_PATH}}" not in body
+    for path in ("/api/health", f"{_PREFIX}/api/health"):
+        response, body = _request(httpd, path, headers=headers)
+        assert response.status == 200
+        assert json.loads(body)["ok"] is True
+
+    response, body = _request(httpd, f"{_PREFIX}?view=logs", headers=headers)
+    assert response.status == 307
+    assert response.getheader("Location") == f"{_PREFIX}/?view=logs"
+    assert body == b""
+    _assert_security_headers(response)
+    response, body = _request(httpd, f"{_PREFIX}-other/api/health", headers=headers)
+    _assert_problem(response, body, 404, "not_found")
+    response, body = _request(
+        httpd, "/", headers={"Host": _EXTERNAL, "X-Forwarded-Prefix": "/../unsafe"}
+    )
+    assert response.status == 200
+    assert b'window.__BASE_PATH__ = "/configured"' in body
+
+
+def test_missing_index_uses_dark_fallback(httpd: FactoryDashboardServer, app: DashboardApp) -> None:
+    (app.static_dir / "index.html").unlink()
+    response, body = _request(httpd, "/", headers={"Host": _EXTERNAL})
+    assert response.status == 200
+    assert response.getheader("Content-Type") == "text/html; charset=utf-8"
+    assert b'name="color-scheme" content="dark"' in body
+    assert b'href="/configured/api/snapshot"' in body
+
+
+def test_default_app_serves_bundled_static_files(config: DashboardConfig) -> None:
+    with _running_server(config) as httpd:
+        response, body = _request(httpd, "/")
+        assert response.status == 200
+        assert b'<script src="./static/app.js"></script>' in body
+
+
+def test_static_assets_must_be_flat_regular_files(
+    httpd: FactoryDashboardServer, app: DashboardApp, tmp_path: Path
+) -> None:
+    secret = tmp_path / "secret.txt"
+    secret.write_bytes(b"private")
+    (app.static_dir / "symlink.txt").symlink_to(secret)
+    (app.static_dir / "internal.txt").symlink_to(app.static_dir / "app.js")
+    (app.static_dir / "nested").mkdir()
+    (app.static_dir / "nested" / "app.js").write_bytes(b"nested")
+    os.mkfifo(app.static_dir / "pipe")
+    (app.static_dir / "binary.unknown_ext").write_bytes(b"\x00\xff")
+
+    headers = {"Host": _EXTERNAL, "X-Forwarded-Prefix": _PREFIX}
+    response, body = _request(httpd, f"{_PREFIX}/static/app.js", headers=headers)
+    assert response.status == 200
+    assert "javascript" in response.getheader("Content-Type", "")
+    assert body == b"window.ready = true;\n"
+    _assert_security_headers(response)
+    response, body = _request(httpd, "/static/binary.unknown_ext")
+    assert response.status == 200
+    assert response.getheader("Content-Type") == "application/octet-stream"
+    assert body == b"\x00\xff"
+    for name in (
+        "",
+        ".",
+        "..",
+        "../secret.txt",
+        "%2e%2e%2fsecret.txt",
+        "%2e%2e%5csecret.txt",
+        "nested",
+        "nested/app.js",
+        "symlink.txt",
+        "internal.txt",
+        "missing.txt",
+        "app.js%00",
+        "pipe",
+    ):
+        response, body = _request(httpd, f"/static/{name}")
+        _assert_problem(response, body, 404, "not_found")
+
+
+@pytest.mark.parametrize(
+    ("hosts", "status", "problem_type"),
+    [
+        (("127.0.0.1", "localhost"), 400, "duplicate_host"),
+        (("127.0.0.1", "127.0.0.1"), 400, "duplicate_host"),
+        (("disallowed.example.test",), 421, "host_not_allowed"),
+        ((), 421, "host_not_allowed"),
+    ],
+)
+def test_host_validation(
+    httpd: FactoryDashboardServer, hosts: tuple[str, ...], status: int, problem_type: str
+) -> None:
+    connection = _connect(httpd)
+    try:
+        connection.putrequest("GET", "/api/health", skip_host=True)
+        for host in hosts:
+            connection.putheader("Host", host)
+        connection.endheaders()
+        with connection.getresponse() as response:
+            _assert_problem(response, response.read(), status, problem_type)
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT", "DELETE", "PATCH", "TRACE", "CONNECT"])
+def test_rejects_other_methods(httpd: FactoryDashboardServer, method: str) -> None:
+    response, body = _request(
+        httpd, "/api/snapshot", method=method, headers={"Expect": "100-continue"}
+    )
+    assert response.getheader("Allow") == _ALLOW
+    _assert_problem(response, body, 405, "method_not_allowed")
