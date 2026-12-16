@@ -121,3 +121,36 @@ def test_app_js_sampling_fallback_and_hostname_header() -> None:
     assert 'ws.workspace_name || ws.hostname || "?"' in js
     for sink in UNSAFE_SINKS:
         assert sink not in js
+
+
+def test_v03_4_panels_and_ids() -> None:
+    html = _read("index.html")
+    for ident in (
+        "tasks", "runs-raw-toggle", "disks", "sparklines",
+        "panel-analytics", "analytics-tabs", "analytics-chart", "analytics-csv",
+    ):  # fmt: skip
+        assert f'id="{ident}"' in html
+
+
+def test_v03_4_app_features() -> None:
+    js = _read("app.js")
+    for token in ("MERGED", "CLOSED", "IN PROGRESS", "DRAFT", "/api/analytics.csv?view=",
+                  "createElementNS", "polyline", "low disk", "By Task", "By Epic",
+                  "Hourly", "Daily", "Monthly"):  # fmt: skip
+        assert token in js
+    assert 'basePath + "/api/analytics.csv' in js
+
+
+@pytest.mark.parametrize("name", ASSETS)
+def test_v03_4_no_cdn_or_absolute_urls(name: str) -> None:
+    text = _read(name)
+    assert not re.search(r"https?://(?!www\.w3\.org/2000/svg)", text)
+
+
+def test_status_label_requires_merge_evidence() -> None:
+    js = _read("app.js")
+    body = js.split("function statusLabel(t)", 1)[1].split("function usd", 1)[0]
+    assert "t.merged" not in body
+    assert body.index("t.has_merge_evidence") < body.index('"closed"')
+    assert body.index("t.merge_sha") < body.index('"closed"')
+    assert 'return "CLOSED"' in body

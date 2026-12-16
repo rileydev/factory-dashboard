@@ -462,12 +462,14 @@ class CgroupTelemetrySampler:
             mem = self._memory()
             have_mem = mem["used"] is not None or mem["limit"] is not None
             have_cpu = has_usage or any(v is not None for v in (quota, nr_thr, thr_us))
+            shared_mounts: dict[str, str] = {}
             disks = sample_disks(
                 self._disk_paths,
                 statvfs=self._statvfs,
                 stat=self._stat,
                 disk_warn_pct=self._warn_pct,
                 disk_warn_free_gb=self._warn_free,
+                shared_mounts=shared_mounts,
             )
             if not (have_mem or have_cpu or disks):
                 return SystemTelemetry(
@@ -496,6 +498,7 @@ class CgroupTelemetrySampler:
                 disks=disks,
                 disk_pressure=any(d.low_disk for d in disks),
                 history=history,
+                shared_disk_mounts=shared_mounts,
             )
             if cpu_pct is not None:
                 with self._lock:
@@ -517,19 +520,23 @@ def sample_disks(
     stat: Callable[[str], Any] | None = None,
     disk_warn_pct: float = 85.0,
     disk_warn_free_gb: float = 5.0,
+    shared_mounts: dict[str, str] | None = None,
 ) -> tuple[DiskMountMetrics, ...]:
     """Sample disk usage per mount, deduplicating mounts sharing one ``st_dev``.
 
+    Record aliases of sampled mounts in ``shared_mounts`` when supplied.
     Unreadable paths are skipped; never raises.
     """
     statvfs_fn = statvfs or os.statvfs
     stat_fn = stat or os.stat
-    seen: set[Any] = set()
+    seen: dict[int, str] = {}
     out: list[DiskMountMetrics] = []
     for path in paths:
         try:
             dev = stat_fn(path).st_dev
             if dev in seen:
+                if shared_mounts is not None and path != seen[dev]:
+                    shared_mounts[path] = seen[dev]
                 continue
             vfs = statvfs_fn(path)
             frsize = vfs.f_frsize or vfs.f_bsize
@@ -540,7 +547,7 @@ def sample_disks(
             free = vfs.f_bavail * frsize
         except (OSError, AttributeError, TypeError, ValueError):
             continue
-        seen.add(dev)
+        seen[dev] = path
         raw_used_pct = used / total * 100.0
         raw_free_gb = free / _GB
         out.append(

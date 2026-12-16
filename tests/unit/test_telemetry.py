@@ -731,8 +731,23 @@ def test_cgroup_sampler_includes_disks_and_history(tmp_path: Path) -> None:
     (tmp_path / "memory.max").write_text("1000\n")
     snap = sampler.sample()
     assert snap.disk_pressure is True
-    assert snap.disks and snap.history
+    assert [disk.mount for disk in snap.disks] == ["/"]
+    assert snap.to_dict()["shared_disk_mounts"] == {"/home": "/"}
     assert snap.history[0].disk_used_pct == 95.0
+
+
+def test_cgroup_sampler_distinguishes_missing_home_from_shared_mount(tmp_path: Path) -> None:
+    def stat(path: str) -> _NS:
+        if path == "/home":
+            raise FileNotFoundError(path)
+        return _NS(st_dev=1)
+
+    sampler = _tel.CgroupTelemetrySampler(
+        tmp_path, tmp_path / "meminfo", statvfs=lambda p: _vfs(100, 25), stat=stat
+    )
+    snap = sampler.sample()
+    assert [disk.mount for disk in snap.disks] == ["/"]
+    assert snap.shared_disk_mounts == {}
 
 
 def test_host_sampler_full(tmp_path: Path) -> None:

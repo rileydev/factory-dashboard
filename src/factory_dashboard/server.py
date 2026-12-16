@@ -9,15 +9,18 @@ import os
 import socket
 import stat
 import threading
-from collections.abc import Iterator
+from collections import Counter
+from collections.abc import Iterable, Iterator
 from contextvars import ContextVar
+from dataclasses import replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from urllib.parse import parse_qs, quote, unquote
 
 from factory_dashboard import __version__
+from factory_dashboard.analytics import CSV_VIEWS, AnalyticsEngine, analytics_to_csv, scrub_text
 from factory_dashboard.drain_reader import read_drain_snapshot
 from factory_dashboard.log_stream import (
     _NOT_FOUND,
@@ -29,7 +32,9 @@ from factory_dashboard.log_stream import (
     read_log_tail,
 )
 from factory_dashboard.models import (
+    MAX_SNAPSHOT_BYTES,
     SNAPSHOT_SCHEMA_VERSION,
+    AnalyticsSnapshot,
     BeadsBacklog,
     BudgetSnapshot,
     DashboardConfig,
@@ -38,6 +43,7 @@ from factory_dashboard.models import (
     LogEntry,
     PRFeedSnapshot,
     SystemTelemetry,
+    TaskCostRollup,
     WorkspaceIdentity,
     parse_coder_base_path,
     utc_now,
@@ -128,6 +134,7 @@ class DashboardApp:
         pr_service: PRReviewsService | None = None,
         telemetry_service: TelemetryService | None = None,
         static_dir: Path | None = None,
+        analytics_engine: AnalyticsEngine | None = None,
     ) -> None:
         self.config = config
         self.policy = build_security_policy(config)
@@ -160,6 +167,19 @@ class DashboardApp:
                 budget_cache_ttl_s=config.budget_cache_ttl_s,
             )
         )
+        self.analytics_engine = (
+            analytics_engine
+            if analytics_engine is not None
+            else AnalyticsEngine(
+                config.state_dir / "drain-runs.jsonl",
+                repo_dir=config.repo_dir,
+                beads_dir=config.beads_dir,
+                litellm_spend_loader=self._spend_usd,
+                project_slug=config.repo_slug,
+            )
+        )
+        self._analytics_preview_lock = threading.Lock()
+        self._analytics_preview: _SnapshotAnalytics | None = None
         self.shutdown_event = threading.Event()
         if telemetry_service is None or type(telemetry_service) is TelemetryService:
             self.telemetry_service.warm_prime(stop_event=self.shutdown_event)
@@ -189,6 +209,17 @@ class DashboardApp:
                     connection.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
+
+    def _spend_usd(self) -> float | None:
+        budget = self.telemetry_service.get_budget()
+        return budget.spend_usd if budget.available else None
+
+    def get_analytics(self) -> AnalyticsSnapshot:
+        """Return analytics without ever raising; errors are scrubbed."""
+        try:
+            return self.analytics_engine.snapshot()
+        except Exception:
+            return AnalyticsSnapshot(error="Analytics collection failed", generated_utc=utc_now())
 
     def _drain_repo_slug(self) -> str:
         return self._snapshot_drain_slug.get(self._latest_drain_slug)
@@ -239,7 +270,45 @@ class DashboardApp:
             beads=beads,
             budget=budget,
             telemetry=telemetry,
+            analytics=self.get_analytics(),
         )
+
+    def snapshot_payload(self) -> dict[str, Any]:
+        """Return the scrubbed, size-bounded snapshot used by /api/snapshot and SSE."""
+        snapshot = self.build_snapshot()
+        base = replace(snapshot, analytics=None, drain=replace(snapshot.drain, recent_runs=()))
+        payload = cast("dict[str, Any]", scrub_json(base.to_dict()))
+        metrics = payload["drain"]["metrics"]
+        # Lane labels come from run data and can redact to the same key.
+        by_lane: Counter[str] = Counter()
+        for lane, count in metrics["by_lane"].items():
+            by_lane[scrub_text(lane)] += count
+        metrics["by_lane"] = dict(by_lane)
+
+        analytics = self._get_analytics_preview(snapshot.analytics)
+        if analytics is not None:
+            payload["analytics"] = analytics.summary
+
+        # Reserve room for the analytics totals before adding the newest runs.
+        remaining = _snapshot_budget(payload)
+        recent_runs, remaining = _fit_rows(
+            (_sized_row(run.to_dict()) for run in reversed(snapshot.drain.recent_runs)), remaining
+        )
+        payload["drain"]["recent_runs"] = recent_runs[::-1]
+        if analytics is not None:
+            payload["analytics"] = analytics.with_detail(remaining)
+        return payload
+
+    def _get_analytics_preview(
+        self, snapshot: AnalyticsSnapshot | None
+    ) -> _SnapshotAnalytics | None:
+        if snapshot is None:
+            return None
+        with self._analytics_preview_lock:
+            preview = self._analytics_preview
+            if preview is None or preview.source is not snapshot:
+                preview = self._analytics_preview = _SnapshotAnalytics(snapshot)
+            return preview
 
     def _read_static(self, name: str) -> bytes | None:
         if name in ("", ".", "..") or any(char in name for char in ("/", "\\", "\x00")):
@@ -264,11 +333,17 @@ class DashboardApp:
     def _snapshot_events(self) -> Iterator[bytes]:
         previous_digest = b""
         while not self.shutdown_event.is_set():
-            snapshot = self.build_snapshot().to_dict()
+            snapshot = self.snapshot_payload()
             stable = {name: value for name, value in snapshot.items() if name != "generated_utc"}
             for name in ("prs", "beads", "budget", "telemetry"):
                 stable[name] = {
                     key: value for key, value in snapshot[name].items() if key != "checked_utc"
+                }
+            if isinstance(snapshot.get("analytics"), dict):
+                stable["analytics"] = {
+                    key: value
+                    for key, value in snapshot["analytics"].items()
+                    if key != "generated_utc"
                 }
             digest = hashlib.sha256(
                 json.dumps(stable, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -308,6 +383,133 @@ class FactoryDashboardServer(ThreadingHTTPServer):
     def shutdown(self) -> None:
         self.app._stop_streams()
         super().shutdown()
+
+
+def scrub_json(value: object) -> object:
+    """Recursively scrub string values while retaining JSON schema keys."""
+    if isinstance(value, str):
+        return scrub_text(value)
+    if isinstance(value, dict):
+        return {key: scrub_json(item) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [scrub_json(item) for item in value]
+    return value
+
+
+SNAPSHOT_MAX_TASKS = 100
+SNAPSHOT_MAX_RUNS_PER_TASK = 5
+SNAPSHOT_MAX_EPICS = 100
+SNAPSHOT_MAX_BUCKETS = 48
+
+
+def _json_size(value: object) -> int:
+    # The HTTP JSON encoder escapes non-ASCII characters, so each character is one byte.
+    return len(json.dumps(value))
+
+
+def _snapshot_budget(payload: dict[str, Any]) -> int:
+    remaining = MAX_SNAPSHOT_BYTES - _json_size(payload)
+    if remaining >= 0:
+        return remaining
+
+    # Historical metadata can exhaust the budget even before any runs are added.
+    # Keep the scalar totals and prioritize the current worker and PR previews.
+    sections = [
+        payload[name] for name in ("workspace", "drain", "prs", "beads", "budget", "telemetry")
+    ]
+    sections.append(payload["drain"]["metrics"])
+    fields = [
+        (
+            key in {"active_workers", "active_shepherd_prs", "prs", "disks"},
+            _json_size(value) - 2,
+            section,
+            key,
+        )
+        for section in sections
+        for key, value in section.items()
+        if key != "metrics" and isinstance(value, (list, dict, str)) and value
+    ]
+    for _, saved, section, key in sorted(fields, key=lambda field: (field[0], -field[1])):
+        section[key] = type(section[key])()
+        remaining += saved
+        if remaining >= 0:
+            break
+    return remaining
+
+
+def _sized_row(data: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    row = cast("dict[str, Any]", scrub_json(data))
+    return row, _json_size(row)
+
+
+def _fit_rows(
+    rows: Iterable[tuple[dict[str, Any], int]], remaining: int
+) -> tuple[list[dict[str, Any]], int]:
+    """Fill a previously budgeted empty array with a prefix of its rows."""
+    kept = []
+    for row, size in rows:
+        size += len(", ") if kept else 0
+        if size > remaining:
+            break
+        kept.append(row)
+        remaining -= size
+    return kept, remaining
+
+
+class _SnapshotAnalytics:
+    """Cache scrubbed detail and byte costs for one analytics engine result."""
+
+    def __init__(self, source: AnalyticsSnapshot) -> None:
+        self.source = source
+        self.summary = cast(
+            "dict[str, Any]",
+            scrub_json(
+                replace(source, tasks=(), epics=(), hourly=(), daily=(), monthly=()).to_dict()
+            ),
+        )
+        self.summary.update(
+            tasks_total=len(source.tasks),
+            tasks_merged=sum(task.merged for task in source.tasks),
+            epics_total=len(source.epics),
+            truncated=False,
+        )
+        # Fit aggregates before individual tasks. Select rows and attempts on the
+        # typed snapshot so conversion never walks the full attempt history.
+        detail = {
+            "hourly": source.hourly[-SNAPSHOT_MAX_BUCKETS:],
+            "daily": source.daily[-SNAPSHOT_MAX_BUCKETS:],
+            "monthly": source.monthly[-SNAPSHOT_MAX_BUCKETS:],
+            "epics": source.epics[:SNAPSHOT_MAX_EPICS],
+            "tasks": source.tasks[:SNAPSHOT_MAX_TASKS],
+        }
+        self.rows: dict[str, list[tuple[dict[str, Any], int]]] = {}
+        for key, rows in detail.items():
+            remaining = MAX_SNAPSHOT_BYTES
+            kept = self.rows[key] = []
+            for row in rows:
+                if isinstance(row, TaskCostRollup) and len(row.runs) > SNAPSHOT_MAX_RUNS_PER_TASK:
+                    data = replace(row, runs=row.runs[-SNAPSHOT_MAX_RUNS_PER_TASK:]).to_dict()
+                    data["runs_truncated"] = True
+                    self.summary["truncated"] = True
+                else:
+                    data = row.to_dict()
+                data, size = _sized_row(data)
+                remaining -= size + (len(", ") if kept else 0)
+                if remaining < 0:
+                    break
+                kept.append((data, size))
+            if len(kept) < len(getattr(source, key)):
+                self.summary["truncated"] = True
+
+    def with_detail(self, remaining: int) -> dict[str, Any]:
+        payload = self.summary.copy()
+        for key, rows in self.rows.items():
+            kept, remaining = _fit_rows(rows, remaining)
+            payload[key] = kept
+            if len(kept) < len(rows):
+                # Changing false to true reduces the serialized size by one byte.
+                payload["truncated"] = True
+        return payload
 
 
 def _parse_int(value: str) -> int | None:
@@ -421,7 +623,11 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                 {"ok": True, "version": __version__, "schema_version": SNAPSHOT_SCHEMA_VERSION}
             )
         elif path == "/api/snapshot":
-            self._json(app.build_snapshot().to_dict())
+            self._json(app.snapshot_payload())
+        elif path == "/api/analytics":
+            self._json(scrub_json(app.get_analytics().to_dict()))
+        elif path == "/api/analytics.csv":
+            self._analytics_csv(query)
         elif path == "/api/reviews":
             index = app.pr_service.list_reviews()
             self._json(
@@ -440,6 +646,21 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             self._not_found()
 
     do_HEAD = do_GET
+
+    def _analytics_csv(self, query: str) -> None:
+        view = parse_qs(query, keep_blank_values=True).get("view", ["tasks"])[0]
+        if view not in CSV_VIEWS:
+            self._problem(400, "invalid_view", "view must be one of: " + ", ".join(CSV_VIEWS))
+            return
+        body = analytics_to_csv(self._app.get_analytics(), view).encode("utf-8")
+        self._start_response(200)
+        self.send_header("Content-Type", "text/csv; charset=utf-8")
+        self.send_header("Content-Disposition", f'attachment; filename="analytics-{view}.csv"')
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def _bead_reviews(self, bead_id: str) -> None:
         try:

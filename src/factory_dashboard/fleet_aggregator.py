@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 
 from factory_dashboard.models import (
     FLEET_SCHEMA_VERSION,
+    MAX_SNAPSHOT_BYTES,
     EpicCostRollup,
     FleetAggregateMetrics,
     FleetAnalyticsSnapshot,
@@ -43,7 +44,7 @@ MEMORY_PRESSURE_RAM_PCT = 80.0
 MEMORY_PRESSURE_SWAP_PCT = 50.0
 MEMORY_PRESSURE_MIN_AVAIL_MB = 1500.0
 
-MAX_BODY_BYTES = 2 * 1024 * 1024
+MAX_BODY_BYTES = MAX_SNAPSHOT_BYTES
 _IDLE_WORKER_STATES = frozenset({"", "idle", "idle_waiting", "stopped"})
 _RUNNING_STATUSES = frozenset({"running", "idle"})
 _DEADLINE_MESSAGE = "snapshot request deadline exceeded"
@@ -228,6 +229,7 @@ def _task(d: dict[str, Any], slug: str, scrub: _Scrub | None) -> TaskCostRollup:
         last_ts_utc=_clean(d.get("last_ts_utc"), _ID_CAP, scrub),
         runs=runs,
         project_slug=slug,
+        has_merge_evidence=bool(d.get("has_merge_evidence")),
     )
 
 
@@ -279,12 +281,13 @@ def parse_workspace_analytics(
             for row in _list(analytics.get("epics"))
             if isinstance(row, dict)
         )
-        merged = sum(1 for task in tasks if task.merged)
+        total = _int(analytics.get("tasks_total"), len(tasks))
+        merged = _int(analytics.get("tasks_merged"), sum(1 for task in tasks if task.merged))
         attributed = _float(analytics.get("total_attributed_cost_usd"))
         project = ProjectCostRollup(
             slug=slug,
             repo_slug=repo_slug,
-            total_tasks=len(tasks),
+            total_tasks=total,
             merged_tasks=merged,
             total_wall_s=_float(analytics.get("total_wall_s")),
             raw_cost_usd=_float(analytics.get("total_raw_cost_usd")),

@@ -94,6 +94,55 @@
     ], d.recent_runs || []));
   }
 
+  // ---- grouped tasks ----
+  var expanded = {};
+  function statusLabel(t) {
+    var ls = t.live_status || "";
+    if (t.has_merge_evidence || t.merge_sha) { return "MERGED"; }
+    if (ls === "closed") { return "CLOSED"; }
+    if (ls === "in_progress") { return "IN PROGRESS"; }
+    return "DRAFT";
+  }
+  function usd(v) { return v == null ? "—" : "$" + Number(v).toFixed(2); }
+  function renderTasks(a) {
+    if (!a || !a.available) { put("tasks", unavailable(a || {}, "analytics")); return; }
+    var tasks = a.tasks || [];
+    var t = el("table"), thead = el("thead"), hr = el("tr"), tb = el("tbody");
+    ["bead", "title", "status", "attempts", "wall", "cost"].forEach(function (c) { hr.appendChild(el("th", c)); });
+    thead.appendChild(hr); t.appendChild(thead);
+    if (!tasks.length) {
+      var er = el("tr"), ec = el("td", "none"); ec.colSpan = 6; ec.className = "muted"; er.appendChild(ec); tb.appendChild(er);
+    }
+    tasks.forEach(function (task) {
+      var label = statusLabel(task), tr = el("tr", null, "task-row");
+      tr.tabIndex = 0;
+      var cells = [["bead", task.bead_id], ["title", task.title], ["status", null],
+        ["attempts", fmt(task.attempts)], ["wall", fmt(task.total_wall_s, 0) + "s"], ["cost", usd(task.attributed_cost_usd)]];
+      cells.forEach(function (c) {
+        var td = el("td"); td.setAttribute("data-label", c[0]);
+        if (c[1] === null) { td.appendChild(badge(label, "status-" + label.replace(" ", "-"))); } else { td.textContent = String(c[1]); }
+        tr.appendChild(td);
+      });
+      var toggle = function () { expanded[task.bead_id] = !expanded[task.bead_id]; renderTasks(lastAnalytics); };
+      tr.addEventListener("click", toggle);
+      tr.addEventListener("keydown", function (ev) { if (ev.key === "Enter") { toggle(); } });
+      tb.appendChild(tr);
+      if (expanded[task.bead_id]) {
+        var ar = el("tr", null, "attempts-row"), ad = el("td"); ad.colSpan = 6;
+        ad.appendChild(table([
+          { key: "ts_utc", label: "ts" }, { key: "outcome", label: "outcome" }, { key: "status", label: "status" },
+          { label: "wall_s", render: function (r) { return fmt(r.wall_s, 0); } },
+          { label: "cost", render: function (r) { return usd(r.attributed_cost_usd); } },
+          { label: "PR", render: function (r) { return linkCell(r.pr_url, "PR"); } },
+          { key: "failure_reason", label: "failure" }
+        ], task.runs || []));
+        ar.appendChild(ad); tb.appendChild(ar);
+      }
+    });
+    t.appendChild(tb);
+    put("tasks", t);
+  }
+
   function renderPanel2(s) {
     var p = s.prs || {};
     if (!p.available) { put("prs", unavailable(p, "PR feed")); return; }
@@ -156,10 +205,208 @@
       tw.appendChild(meter("Swap", t.swap_pct, fmt(t.swap_used_mb, 0) + " / " + fmt(t.swap_limit_mb, 0) + " MB"));
       put("telemetry", tw);
     }
+    renderDisks(t);
+    renderSparklines(t);
+  }
+
+  function renderDisks(t) {
+    var w = $("disks"); clear(w);
+    var disks = new Map((t.disks || []).map(function (d) { return [d.mount, d]; }));
+    var shared = t.shared_disk_mounts || {};
+    var mounts = new Set(["/", "/home", ...disks.keys(), ...Object.keys(shared)]);
+    mounts.forEach(function (mount) {
+      var label = "Disk " + mount, d = disks.get(mount);
+      if (!d || !Number.isFinite(d.used_pct)) {
+        var status = shared[mount] ? "shares the " + shared[mount] + " filesystem" : "Disk data unavailable";
+        w.appendChild(el("div", label + ": " + status, "row muted"));
+        return;
+      }
+      var row = meter(label, d.used_pct,
+        fmt(d.used_gb) + " GB used / " + fmt(d.free_gb) + " GB free (" + fmt(d.used_pct) + "%)");
+      if (d.low_disk) {
+        row.firstChild.appendChild(badge("low disk", "bad"));
+        row.lastChild.classList.add("low");
+      }
+      w.appendChild(row);
+    });
+  }
+
+  var SVGNS = "http://www.w3.org/2000/svg";
+  function svgEl(tag, attrs) {
+    var e = document.createElementNS(SVGNS, tag);
+    Object.keys(attrs || {}).forEach(function (k) { e.setAttribute(k, String(attrs[k])); });
+    return e;
+  }
+  function sparkline(values, label) {
+    var points = [], n = values.length;
+    values.forEach(function (v, i) {
+      if (!Number.isFinite(v)) { return; }
+      var x = n > 1 ? 3 + (i / (n - 1)) * 94 : 50;
+      var y = 35 - Math.max(0, Math.min(100, v)) * 0.3;
+      points.push([x, y]);
+    });
+    if (!points.length) { return el("div", "Waiting for samples…", "muted spark-empty"); }
+
+    var svg = svgEl("svg", { role: "img", "aria-label": label });
+    if (points.length === 1) {
+      var [x, y] = points[0];
+      svg.appendChild(svgEl("circle", { cx: x + "%", cy: y, r: 3.5 }));
+    } else {
+      svg.setAttribute("viewBox", "0 0 100 40");
+      svg.setAttribute("preserveAspectRatio", "none");
+      svg.appendChild(svgEl("polyline", { points: points.join(" ") }));
+    }
+    return svg;
+  }
+  function renderSparklines(t) {
+    var hist = t.history || [], w = $("sparklines"); clear(w);
+    [["CPU", "cpu_pct"], ["RAM", "mem_pct"], ["Swap", "swap_pct"], ["Disk", "disk_used_pct"]].forEach(function (k) {
+      var box = el("div", null, "spark");
+      var vals = hist.map(function (h) { return h[k[1]]; });
+      var last = vals.length ? vals[vals.length - 1] : null;
+      box.appendChild(el("div", k[0] + " " + (Number.isFinite(last) ? fmt(last) + "%" : "—"), "muted"));
+      box.appendChild(sparkline(vals, k[0] + " utilization history"));
+      w.appendChild(box);
+    });
+  }
+
+  // ---- analytics panel ----
+  var lastAnalytics = null, analyticsView = "tasks";
+  var VIEWS = [["tasks", "By Task"], ["epics", "By Epic"], ["hourly", "Hourly"], ["daily", "Daily"], ["monthly", "Monthly"]];
+  function barChart(rows, labelKey, valueKey, label) {
+    var svg = svgEl("svg", {
+      viewBox: "0 0 400 180", preserveAspectRatio: "none", role: "img", "aria-label": label
+    });
+    var max = 0; rows.forEach(function (r) { max = Math.max(max, Number(r[valueKey]) || 0); });
+    var n = rows.length, bw = n ? 400 / n : 400;
+    rows.forEach(function (r, i) {
+      var v = Number(r[valueKey]) || 0, h = max ? (v / max) * 150 : 0;
+      var rect = svgEl("rect", { x: (i * bw + 1).toFixed(2), y: (160 - h).toFixed(2), width: Math.max(1, bw - 2).toFixed(2), height: h.toFixed(2) });
+      var title = svgEl("title", {}); title.textContent = r[labelKey] + ": $" + v.toFixed(2);
+      rect.appendChild(title); svg.appendChild(rect);
+    });
+    return svg;
+  }
+  function taskCostChart(rows) {
+    var list = el("ul", null, "task-cost-bars");
+    list.setAttribute("role", "list");
+    list.setAttribute("aria-label", "Attributed cost by task");
+    list.tabIndex = 0;
+    var max = rows.reduce(function (largest, r) { return Math.max(largest, Number(r.attributed_cost_usd) || 0); }, 0);
+    rows.forEach(function (r) {
+      var row = el("li");
+      var value = Number(r.attributed_cost_usd) || 0;
+      var bar = svgEl("svg", { viewBox: "0 0 100 8", preserveAspectRatio: "none", "aria-hidden": "true" });
+      bar.appendChild(svgEl("rect", { width: max ? (value / max) * 100 : 0, height: 8 }));
+      row.append(el("span", r.bead_id), bar, el("span", usd(r.attributed_cost_usd), "task-cost-value"));
+      list.appendChild(row);
+    });
+    return list;
+  }
+  function renderAnalytics(a) {
+    lastAnalytics = a;
+    var tabs = $("analytics-tabs"); clear(tabs);
+    VIEWS.forEach(function (v) {
+      var b = el("button", v[1]); b.type = "button"; b.setAttribute("role", "tab");
+      if (v[0] === analyticsView) { b.className = "tab-active"; }
+      b.addEventListener("click", function () { analyticsView = v[0]; renderAnalytics(lastAnalytics); });
+      tabs.appendChild(b);
+    });
+    $("analytics-csv").href = basePath + "/api/analytics.csv?view=" + encodeURIComponent(analyticsView);
+    $("analytics-cost-scope").hidden = !a || !a.available;
+    if (!a || !a.available) {
+      put("analytics-summary", el("span")); put("analytics-chart", el("span")); put("analytics-table", unavailable(a || {}, "analytics"));
+      return;
+    }
+    var sm = $("analytics-summary"); clear(sm);
+    var mode = a.attribution_mode || "";
+    var modeLabel = mode ? mode[0].toUpperCase() + mode.slice(1).replace(/_/g, " ") : "—";
+    [["Attributed Run Cost", usd(a.total_attributed_cost_usd)], ["Raw Run-Log Cost", usd(a.total_raw_cost_usd)],
+      ["Unattributed LiteLLM Spend", usd(a.unattributed_spend_usd)], ["Wall-Clock", fmt(a.total_wall_s, 0) + "s"],
+      ["Mode", modeLabel]].forEach(function (k) {
+      var c = el("div", null, "kpi"); c.appendChild(el("div", k[1], "v")); c.appendChild(el("div", k[0], "l")); sm.appendChild(c);
+    });
+    var rows = a[analyticsView] || [], cols, labelKey = "bucket";
+    if (analyticsView === "tasks") {
+      cols = [{ key: "bead_id", label: "bead" }, { key: "title", label: "title" }, { key: "attempts", label: "attempts" },
+        { label: "wall_s", render: function (r) { return fmt(r.total_wall_s, 0); } },
+        { label: "cost", render: function (r) { return usd(r.attributed_cost_usd); } }];
+    } else if (analyticsView === "epics") {
+      labelKey = "epic_id";
+      cols = [{ key: "epic_id", label: "epic" }, { key: "title", label: "title" }, { key: "merged_tasks", label: "merged" },
+        { key: "total_tasks", label: "tasks" },
+        { label: "wall_s", render: function (r) { return fmt(r.total_wall_s, 0); } },
+        { label: "cost", render: function (r) { return usd(r.attributed_cost_usd); } }];
+    } else {
+      cols = [{ key: "bucket", label: "bucket" }, { key: "runs", label: "runs" }, { key: "merged_runs", label: "merged" },
+        { label: "wall_s", render: function (r) { return fmt(r.wall_s, 0); } },
+        { label: "cost", render: function (r) { return usd(r.attributed_cost_usd); } }];
+    }
+    var chart = $("analytics-chart"), previousList = chart.querySelector(".task-cost-bars");
+    var scrollTop = previousList?.scrollTop ?? 0;
+    var hadFocus = previousList === document.activeElement;
+    clear(chart);
+    if (rows.length) {
+      var figure = el("figure"), metric = "Attributed cost (USD)";
+      var viewLabel = VIEWS.find(function (v) { return v[0] === analyticsView; })[1];
+      var plot = analyticsView === "tasks" ? taskCostChart(rows) :
+        barChart(rows, labelKey, "attributed_cost_usd", metric + " — " + viewLabel);
+      figure.append(el("figcaption", metric), plot);
+      chart.appendChild(figure);
+      if (previousList && analyticsView === "tasks") {
+        plot.scrollTop = scrollTop;
+        if (hadFocus) { plot.focus({ preventScroll: true }); }
+      }
+    }
+    put("analytics-table", table(cols, rows));
   }
 
   function render(s) {
-    renderHeader(s); renderPanel1(s); renderPanel2(s); renderPanel3(s);
+    renderHeader(s); renderPanel1(s); renderPanel2(s); renderPanel3(s); updateAnalytics(s.analytics);
+  }
+
+  var analyticsRequest = null;
+  function setAnalyticsNotice(text) {
+    ["tasks-detail-status", "analytics-detail-status"].forEach(function (id) {
+      $(id).textContent = text;
+      $(id).hidden = !text;
+    });
+  }
+  function renderAnalyticsData(a) {
+    renderTasks(a);
+    renderAnalytics(a);
+  }
+  function updateAnalytics(a) {
+    if (!a || !a.truncated) {
+      analyticsRequest = null;
+      setAnalyticsNotice("");
+      renderAnalyticsData(a);
+      return;
+    }
+    if (analyticsRequest && analyticsRequest.generatedAt === a.generated_utc) { return; }
+    var request = { generatedAt: a.generated_utc };
+    analyticsRequest = request;
+    if (!lastAnalytics || !lastAnalytics.available || lastAnalytics.truncated) {
+      renderAnalyticsData(a);
+      setAnalyticsNotice("Loading full analytics…");
+    }
+    fetch(basePath + "/api/analytics", { headers: { Accept: "application/json" } })
+      .then(function (r) { if (!r.ok) { throw new Error("HTTP " + r.status); } return r.json(); })
+      .then(function (full) {
+        if (analyticsRequest !== request) { return; }
+        if (!full.available) { throw new Error("Analytics unavailable"); }
+        setAnalyticsNotice("");
+        renderAnalyticsData(full);
+      })
+      .catch(function () {
+        if (analyticsRequest !== request) { return; }
+        setAnalyticsNotice("Full analytics could not be loaded. Retrying…");
+        setTimeout(function () {
+          if (analyticsRequest !== request) { return; }
+          analyticsRequest = null;
+          updateAnalytics(a);
+        }, 5000);
+      });
   }
 
   // ---- live snapshot updates ----
@@ -316,6 +563,10 @@
 
   function init() {
     $("snapshot-link").href = basePath + "/api/snapshot";
+    $("runs-raw-toggle").addEventListener("change", function () {
+      var raw = $("runs-raw-toggle").checked;
+      $("runs").hidden = !raw; $("tasks").hidden = raw;
+    });
     $("review-close").addEventListener("click", function () { $("review-drawer").hidden = true; });
     fetchSnapshot();
     connectEvents();

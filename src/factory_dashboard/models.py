@@ -10,6 +10,7 @@ from typing import Any
 
 SNAPSHOT_SCHEMA_VERSION = "factory-dashboard.snapshot.v1"
 FLEET_SCHEMA_VERSION = "factory-dashboard.fleet.v1"
+MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
 
 WORKSPACE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _CODER_BASE_PATH_RE = re.compile(
@@ -345,6 +346,7 @@ class SystemTelemetry(_Serializable):
     disks: tuple[DiskMountMetrics, ...] = ()
     disk_pressure: bool = False
     history: tuple[TelemetrySample, ...] = ()
+    shared_disk_mounts: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -399,6 +401,7 @@ class TaskCostRollup(_Serializable):
     last_ts_utc: str = ""
     runs: tuple[TaskAttemptSummary, ...] = ()
     project_slug: str = ""
+    has_merge_evidence: bool = False
 
 
 @dataclass(frozen=True)

@@ -19,17 +19,23 @@ from pathlib import Path
 import pytest
 
 from factory_dashboard import __version__
+from factory_dashboard import models as models_module
 from factory_dashboard import pr_reviews as pr_reviews_module
 from factory_dashboard import server as server_module
+from factory_dashboard.fleet_aggregator import MAX_BODY_BYTES, parse_workspace_analytics
 from factory_dashboard.log_stream import SSE_KEEPALIVE
 from factory_dashboard.models import (
     SNAPSHOT_SCHEMA_VERSION,
+    AnalyticsSnapshot,
     BeadsBacklog,
     BudgetSnapshot,
     DashboardConfig,
     DrainSnapshot,
+    FleetTarget,
     ReviewSummary,
     SystemTelemetry,
+    TaskAttemptSummary,
+    TaskCostRollup,
     utc_now,
 )
 from factory_dashboard.pr_reviews import PRReviewsService
@@ -742,7 +748,12 @@ def _slug_app(
         return _pr_runner(cmd, **kw)
 
     monkeypatch.setattr(pr_reviews_module.subprocess, "run", runner)
-    return DashboardApp(cfg, telemetry_service=_TelemetrySource(cfg.repo_dir))
+    engine = server_module.AnalyticsEngine(
+        cfg.state_dir / "drain-runs.jsonl", beads_loader=lambda: []
+    )
+    return DashboardApp(
+        cfg, telemetry_service=_TelemetrySource(cfg.repo_dir), analytics_engine=engine
+    )
 
 
 def test_pr_service_uses_latest_drain_slug(
@@ -810,3 +821,284 @@ def test_overlapping_snapshots_use_their_own_drain_slug(
             resume_reviews.set()
         assert first.result(timeout=5).prs.repo_slug == "o/first"
     assert app.pr_service.get_snapshot().repo_slug == "o/second"
+
+
+_SYNTH_SECRET = "ghp_" + "A1b2C3d4E5f6G7h8I9j0"
+
+
+def _write_analytics_run(config: DashboardConfig) -> None:
+    run = {
+        "bead_id": "fd-07",
+        "title": f"=cmd {_SYNTH_SECRET}",
+        "outcome": "merged",
+        "wall_s": 10,
+        "cost_usd": 1.5,
+        "ts_utc": "2026-12-16T10:00:00Z",
+        "merge_sha": "abc",
+        "failure_reason": f"details {_SYNTH_SECRET}",
+    }
+    (config.state_dir / "drain-runs.jsonl").write_text(json.dumps(run) + "\n", encoding="utf-8")
+
+
+def test_snapshot_and_analytics_endpoint(
+    httpd: FactoryDashboardServer, app: DashboardApp, config: DashboardConfig
+) -> None:
+    app.analytics_engine = server_module.AnalyticsEngine(
+        config.state_dir / "drain-runs.jsonl", beads_loader=lambda: [], cache_ttl_s=0
+    )
+    _write_analytics_run(config)
+    response, body = _request(httpd, "/api/analytics")
+    assert response.status == 200
+    _assert_security_headers(response)
+    data = json.loads(body)
+    assert data["available"] is True
+    (task,) = data["tasks"]
+    assert task["bead_id"] == "fd-07"
+    assert task["title"] == "=cmd [REDACTED]"
+    assert task["runs"][0]["failure_reason"] == "details [REDACTED]"
+    assert _SYNTH_SECRET.encode() not in body
+    _, snap = _request(httpd, "/api/snapshot")
+    assert json.loads(snap)["analytics"]["tasks"][0]["bead_id"] == "fd-07"
+
+
+def test_analytics_csv_views_and_errors(
+    httpd: FactoryDashboardServer, app: DashboardApp, config: DashboardConfig
+) -> None:
+    app.analytics_engine = server_module.AnalyticsEngine(
+        config.state_dir / "drain-runs.jsonl", beads_loader=lambda: [], cache_ttl_s=0
+    )
+    _write_analytics_run(config)
+    for view in ("tasks", "epics", "hourly", "daily", "monthly"):
+        response, body = _request(httpd, f"/api/analytics.csv?view={view}")
+        assert response.status == 200
+        assert (response.getheader("Content-Type") or "").startswith("text/csv")
+        assert (
+            response.getheader("Content-Disposition")
+            == f'attachment; filename="analytics-{view}.csv"'
+        )
+        _assert_security_headers(response)
+        assert body.splitlines()[0]
+    _, tasks = _request(httpd, "/api/analytics.csv")
+    assert b"'=cmd [REDACTED]" in tasks
+    assert _SYNTH_SECRET.encode() not in tasks
+    response, body = _request(httpd, "/api/analytics.csv?view=bogus")
+    _assert_problem(response, body, 400, "invalid_view")
+    response, body = _request(httpd, "/api/analytics.csv?view=tasks", method="HEAD")
+    assert response.status == 200
+    assert body == b""
+    assert response.getheader("Content-Disposition") == 'attachment; filename="analytics-tasks.csv"'
+    _assert_security_headers(response)
+
+
+@pytest.mark.parametrize("path", ["/api/analytics", "/api/analytics.csv?view=tasks"])
+def test_analytics_routes_enforce_host_and_method(httpd: FactoryDashboardServer, path: str) -> None:
+    response, body = _request(httpd, path, headers={"Host": "disallowed.example.test"})
+    _assert_problem(response, body, 421, "host_not_allowed")
+    response, body = _request(httpd, path, method="POST")
+    _assert_problem(response, body, 405, "method_not_allowed")
+    assert response.getheader("Allow") == _ALLOW
+
+
+def test_analytics_failure_and_scrub(
+    httpd: FactoryDashboardServer, app: DashboardApp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom() -> None:
+        raise RuntimeError("secret")
+
+    monkeypatch.setattr(app.analytics_engine, "snapshot", boom)
+    response, body = _request(httpd, "/api/analytics")
+    assert response.status == 200
+    assert json.loads(body)["available"] is False
+    assert b"secret" not in body
+    assert server_module.scrub_json({"a": ["ghp_" + "a" * 36, 1]}) == {"a": ["[REDACTED]", 1]}
+
+
+def test_snapshot_and_events_scrub_recent_runs_and_sum_redacted_lane_counts(
+    httpd: FactoryDashboardServer, config: DashboardConfig
+) -> None:
+    other_token = "ghp_" + "Z" * 20
+    lanes = [_SYNTH_SECRET, other_token, _SYNTH_SECRET, "[REDACTED]", "quick"]
+    runs = [
+        {"bead_id": "fd-07", "outcome": "failed", "lane": lane, "failure_reason": f"boom {lane}"}
+        for lane in lanes
+    ]
+    (config.state_dir / "drain-runs.jsonl").write_text(
+        "".join(json.dumps(run) + "\n" for run in runs), encoding="utf-8"
+    )
+    _, body = _request(httpd, "/api/snapshot")
+    with _open_response(httpd, "/api/events") as stream:
+        _assert_sse(stream)
+        _, event = _event(stream, "snapshot")
+    for payload in (json.loads(body), event):
+        serialized = json.dumps(payload)
+        assert _SYNTH_SECRET not in serialized and other_token not in serialized
+        drain = payload["drain"]
+        assert isinstance(drain, dict)
+        assert drain["recent_runs"][0]["failure_reason"] == "boom [REDACTED]"
+        assert drain["metrics"]["by_lane"] == {"[REDACTED]": 4, "quick": 1}
+
+
+@pytest.mark.parametrize(
+    ("task_count", "failure_reason"),
+    [(100, "x" * 4096), (100, "é" * 2048), (101, "")],
+    ids=["ascii-byte-budget", "escaped-byte-budget", "task-cap"],
+)
+def test_snapshot_detail_budget_preserves_fleet_totals_and_full_local_endpoint(
+    httpd: FactoryDashboardServer,
+    app: DashboardApp,
+    config: DashboardConfig,
+    task_count: int,
+    failure_reason: str,
+) -> None:
+    path = config.state_dir / "drain-runs.jsonl"
+    app.analytics_engine = server_module.AnalyticsEngine(path, beads_loader=lambda: [])
+    with path.open("w", encoding="utf-8") as stream:
+        for n in range(task_count):
+            for attempt in range(6 if n == task_count - 1 and not failure_reason else 5):
+                run = {
+                    "bead_id": f"fd-{n:03d}",
+                    "outcome": "merged" if attempt == 0 else "failed",
+                    "merge_sha": "abc" if attempt == 0 else "",
+                    "exact_cost_usd": 1.0 if attempt == 0 else 0.0,
+                    "failure_reason": failure_reason,
+                    "ts_utc": utc_now(),
+                }
+                stream.write(json.dumps(run, ensure_ascii=False) + "\n")
+
+    response, body = _request(httpd, "/api/snapshot")
+    assert response.status == 200
+    assert len(body) <= MAX_BODY_BYTES
+    snapshot = json.loads(body)
+    analytics = snapshot["analytics"]
+    assert analytics["truncated"] is True
+    assert 0 < len(analytics["tasks"]) < task_count
+    assert analytics["tasks_total"] == analytics["tasks_merged"] == task_count
+    assert snapshot["telemetry"]["cpu_pct"] == 12.5
+    fleet = parse_workspace_analytics(FleetTarget(slug="test"), snapshot)
+    (project,) = fleet.projects
+    assert project.total_tasks == project.merged_tasks == task_count
+    assert project.attributed_cost_usd == task_count
+    assert project.cost_per_merged_task_usd == 1.0
+
+    _, full_body = _request(httpd, "/api/analytics")
+    full = json.loads(full_body)
+    assert len(full["tasks"]) == task_count
+    assert analytics["hourly"] == full["hourly"]
+    if failure_reason:
+        assert full["tasks"][0]["runs"][0]["failure_reason"] == failure_reason
+    else:
+        assert len(analytics["tasks"][0]["runs"]) == 5
+        assert len(full["tasks"][0]["runs"]) == 6
+
+
+def test_snapshot_reserves_analytics_summary_before_recent_runs(
+    httpd: FactoryDashboardServer, app: DashboardApp, config: DashboardConfig
+) -> None:
+    path = config.state_dir / "drain-runs.jsonl"
+    app.analytics_engine = server_module.AnalyticsEngine(
+        path, beads_loader=lambda: [], cache_ttl_s=0
+    )
+    runs = [
+        {
+            "bead_id": f"fd-{i:02d}",
+            "outcome": "merged",
+            "merge_sha": "abc",
+            "exact_cost_usd": 1,
+            "failure_reason": "",
+        }
+        for i in range(50)
+    ]
+
+    def write_runs() -> None:
+        path.write_text("".join(json.dumps(run) + "\n" for run in runs), encoding="utf-8")
+
+    write_runs()
+    # Leave less space than the analytics summary needs with all 50 runs present.
+    base = replace(app.build_snapshot(), analytics=None)
+    padding, extra = divmod(MAX_BODY_BYTES - len(json.dumps(base.to_dict())) - 64, len(runs))
+    for i, run in enumerate(runs):
+        run["failure_reason"] = "x" * (padding + (i < extra))
+    write_runs()
+
+    response, body = _request(httpd, "/api/snapshot")
+    assert response.status == 200
+    assert len(body) <= MAX_BODY_BYTES
+    snapshot = json.loads(body)
+    assert [run["bead_id"] for run in snapshot["drain"]["recent_runs"]] == [
+        run["bead_id"] for run in runs[1:]
+    ]
+    assert snapshot["drain"]["metrics"]["total_runs"] == 50
+    assert snapshot["drain"]["workers_configured"] == 4
+    assert snapshot["telemetry"]["cpu_pct"] == 12.5
+    (project,) = parse_workspace_analytics(FleetTarget(slug="test"), snapshot).projects
+    assert project.total_tasks == project.merged_tasks == project.attributed_cost_usd == 50
+
+
+def test_snapshot_limits_oversized_history_outside_analytics(
+    httpd: FactoryDashboardServer, app: DashboardApp, config: DashboardConfig
+) -> None:
+    path = config.state_dir / "drain-runs.jsonl"
+    app.analytics_engine = server_module.AnalyticsEngine(path, beads_loader=lambda: [])
+    _write_analytics_run(config)
+    (config.state_dir / "drain-attempted.json").write_text(
+        json.dumps({"fd-07": {"detail": "é" * (MAX_BODY_BYTES // 4)}}), encoding="utf-8"
+    )
+    (config.state_dir / "drain-status.json").write_text(
+        json.dumps({"state": "running", "active_workers": {"builder-1": {"state": "building"}}}),
+        encoding="utf-8",
+    )
+
+    response, body = _request(httpd, "/api/snapshot")
+    assert response.status == 200
+    assert len(body) <= MAX_BODY_BYTES
+    snapshot = json.loads(body)
+    assert snapshot["drain"]["attempted"] == []
+    assert snapshot["drain"]["active_workers"][0]["worker_id"] == "builder-1"
+    assert snapshot["drain"]["metrics"]["total_runs"] == 1
+    assert snapshot["prs"]["prs"][0]["bead_id"] == "fd-07"
+    assert snapshot["telemetry"]["cpu_pct"] == 12.5
+    assert snapshot["analytics"]["tasks_total"] == snapshot["analytics"]["tasks_merged"] == 1
+
+
+def test_snapshot_and_events_reuse_only_bounded_analytics_detail(
+    httpd: FactoryDashboardServer, app: DashboardApp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs = tuple(TaskAttemptSummary(str(i), "merged", "closed", "", 1, 1, 1) for i in range(9))
+    tasks = tuple(TaskCostRollup(f"fd-{i}", "", "closed", runs=runs) for i in range(4000))
+    source = AnalyticsSnapshot(available=True, total_raw_cost_usd=12.5, tasks=tasks)
+    monkeypatch.setattr(app.analytics_engine, "snapshot", lambda: source)
+    convert = models_module.to_plain
+    attempts_converted: list[TaskAttemptSummary] = []
+
+    def track_conversion(obj: object) -> object:
+        if isinstance(obj, TaskAttemptSummary):
+            attempts_converted.append(obj)
+        return convert(obj)
+
+    monkeypatch.setattr(models_module, "to_plain", track_conversion)
+    _, body = _request(httpd, "/api/snapshot")
+    out = json.loads(body)["analytics"]
+    assert out["tasks_total"] == 4000
+    assert out["truncated"] is True
+    assert out["total_raw_cost_usd"] == 12.5
+    assert len(out["tasks"]) == server_module.SNAPSHOT_MAX_TASKS
+    kept_runs = list(runs[-server_module.SNAPSHOT_MAX_RUNS_PER_TASK :])
+    assert len(out["tasks"][0]["runs"]) == len(kept_runs)
+    assert attempts_converted == kept_runs * server_module.SNAPSHOT_MAX_TASKS
+
+    _, next_body = _request(httpd, "/api/snapshot")
+    assert json.loads(next_body)["analytics"] == out
+    with _open_response(httpd, "/api/events") as stream:
+        _, event = _event(stream, "snapshot")
+        assert event["analytics"] == out
+        assert _frame(stream) == SSE_KEEPALIVE
+    assert len(attempts_converted) == server_module.SNAPSHOT_MAX_TASKS * len(kept_runs)
+
+    # A new engine result invalidates the preview even with the same timestamp.
+    source = replace(source, tasks=tasks[-1:], total_raw_cost_usd=4)
+    _, updated = _request(httpd, "/api/snapshot")
+    preview = json.loads(updated)["analytics"]
+    assert preview["tasks_total"] == 1
+    assert preview["tasks"][0]["bead_id"] == tasks[-1].bead_id
+    assert preview["total_raw_cost_usd"] == 4
+    assert attempts_converted == kept_runs * (server_module.SNAPSHOT_MAX_TASKS + 1)

@@ -444,6 +444,7 @@ def build_analytics(
                 last_ts_utc=scrub_text(last.ts_utc),
                 runs=summaries,
                 project_slug=scrub_text(project_slug or last.project_slug),
+                has_merge_evidence=any(_is_merged_run(run) for run in group),
             )
         )
     tasks.sort(key=lambda t: (t.last_ts_utc, t.bead_id), reverse=True)
