@@ -2,22 +2,28 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 import os
 import re
+import socket
 import subprocess
 import threading
 import time
 import urllib.request
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
 from factory_dashboard.models import (
     BeadsBacklog,
     BudgetSnapshot,
+    DiskMountMetrics,
+    HostTelemetrySnapshot,
     SystemTelemetry,
+    TelemetrySample,
     utc_now,
 )
 
@@ -34,6 +40,8 @@ _FACTORY_DENY = frozenset(
     }
 )
 _MB = 1024.0 * 1024.0
+_GB = 1024.0**3
+DEFAULT_DISK_PATHS: tuple[str, ...] = ("/", "/home")
 
 
 def scrub_secret(text: str, secret: str) -> str:
@@ -297,10 +305,24 @@ class CgroupTelemetrySampler:
         cgroup_root: Path = Path("/sys/fs/cgroup"),
         meminfo_path: Path = Path("/proc/meminfo"),
         clock: Callable[[], float] | None = None,
+        *,
+        disk_paths: Sequence[str] = DEFAULT_DISK_PATHS,
+        statvfs: Callable[[str], Any] | None = None,
+        stat: Callable[[str], Any] | None = None,
+        disk_warn_pct: float = 85.0,
+        disk_warn_free_gb: float = 5.0,
+        history_maxlen: int = 360,
+        history_min_interval_s: float = 10.0,
     ) -> None:
         self._root = cgroup_root
         self._meminfo = meminfo_path
         self._clock = clock or time.monotonic
+        self._disk_paths = tuple(disk_paths)
+        self._statvfs = statvfs
+        self._stat = stat
+        self._warn_pct = disk_warn_pct
+        self._warn_free = disk_warn_free_gb
+        self._history = TelemetryHistory(history_maxlen, history_min_interval_s, self._clock)
         self._prev: tuple[float, int] | None = None
         self._warm_snapshot: SystemTelemetry | None = None
         self._last_cpu_pct: float | None = None
@@ -435,7 +457,14 @@ class CgroupTelemetrySampler:
             mem = self._memory()
             have_mem = mem["used"] is not None or mem["limit"] is not None
             have_cpu = has_usage or any(v is not None for v in (quota, nr_thr, thr_us))
-            if not (have_mem or have_cpu):
+            disks = sample_disks(
+                self._disk_paths,
+                statvfs=self._statvfs,
+                stat=self._stat,
+                disk_warn_pct=self._warn_pct,
+                disk_warn_free_gb=self._warn_free,
+            )
+            if not (have_mem or have_cpu or disks):
                 return SystemTelemetry(
                     available=False, checked_utc=utc_now(), error="no cgroup or meminfo metrics"
                 )
@@ -454,6 +483,15 @@ class CgroupTelemetrySampler:
                 swap_pct=_pct(mem["swap_used"], mem["swap_limit"]),
                 checked_utc=utc_now(),
             )
+            history = self._history.record(
+                cpu_pct, result.mem_pct, result.swap_pct, _max_disk_pct(disks)
+            )
+            result = dataclasses.replace(
+                result,
+                disks=disks,
+                disk_pressure=any(d.low_disk for d in disks),
+                history=history,
+            )
             if cpu_pct is not None:
                 with self._lock:
                     self._warm_snapshot = result
@@ -461,6 +499,214 @@ class CgroupTelemetrySampler:
         except Exception:  # noqa: BLE001 - contract: never raise
             return SystemTelemetry(
                 available=False, checked_utc=utc_now(), error="system telemetry sampling failed"
+            )
+
+
+# --------------------------------------------------------------------------- disk / history
+
+
+def sample_disks(
+    paths: Sequence[str] = DEFAULT_DISK_PATHS,
+    *,
+    statvfs: Callable[[str], Any] | None = None,
+    stat: Callable[[str], Any] | None = None,
+    disk_warn_pct: float = 85.0,
+    disk_warn_free_gb: float = 5.0,
+) -> tuple[DiskMountMetrics, ...]:
+    """Sample disk usage per mount, deduplicating mounts sharing one ``st_dev``.
+
+    Unreadable paths are skipped; never raises.
+    """
+    statvfs_fn = statvfs or os.statvfs
+    stat_fn = stat or os.stat
+    seen: set[Any] = set()
+    out: list[DiskMountMetrics] = []
+    for path in paths:
+        try:
+            dev = stat_fn(path).st_dev
+            if dev in seen:
+                continue
+            vfs = statvfs_fn(path)
+            frsize = vfs.f_frsize or vfs.f_bsize
+            total = vfs.f_blocks * frsize
+            if total <= 0:
+                continue
+            used = (vfs.f_blocks - vfs.f_bfree) * frsize
+            free = vfs.f_bavail * frsize
+        except (OSError, AttributeError, TypeError, ValueError):
+            continue
+        seen.add(dev)
+        raw_used_pct = used / total * 100.0
+        raw_free_gb = free / _GB
+        out.append(
+            DiskMountMetrics(
+                mount=path,
+                used_gb=round(used / _GB, 2),
+                free_gb=round(raw_free_gb, 2),
+                total_gb=round(total / _GB, 2),
+                used_pct=round(raw_used_pct, 2),
+                low_disk=raw_used_pct >= disk_warn_pct or raw_free_gb < disk_warn_free_gb,
+            )
+        )
+    return tuple(out)
+
+
+class TelemetryHistory:
+    """Bounded, thread-safe rolling ring buffer of :class:`TelemetrySample`."""
+
+    def __init__(
+        self,
+        maxlen: int = 360,
+        min_interval_s: float = 10.0,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._buf: deque[TelemetrySample] = deque(maxlen=max(1, int(maxlen)))
+        self._min_interval = max(0.0, float(min_interval_s))
+        self._clock = clock or time.monotonic
+        self._last: float | None = None
+        self._lock = threading.Lock()
+
+    def record(
+        self,
+        cpu_pct: float | None,
+        mem_pct: float | None,
+        swap_pct: float | None,
+        disk_used_pct: float | None,
+    ) -> tuple[TelemetrySample, ...]:
+        """Append a sample unless the minimum interval has not elapsed; return history."""
+        with self._lock:
+            now = self._clock()
+            if self._last is None or now - self._last >= self._min_interval:
+                self._last = now
+                self._buf.append(
+                    TelemetrySample(
+                        ts_utc=utc_now(),
+                        cpu_pct=cpu_pct,
+                        mem_pct=mem_pct,
+                        swap_pct=swap_pct,
+                        disk_used_pct=disk_used_pct,
+                    )
+                )
+            return tuple(self._buf)
+
+
+def _max_disk_pct(disks: Sequence[DiskMountMetrics]) -> float | None:
+    vals = [d.used_pct for d in disks if d.used_pct is not None]
+    return max(vals) if vals else None
+
+
+# --------------------------------------------------------------------------- host
+class HostTelemetrySampler:
+    """Sample the fleet host VM via /proc/stat, /proc/meminfo and statvfs."""
+
+    def __init__(
+        self,
+        proc_stat_path: Path = Path("/proc/stat"),
+        meminfo_path: Path = Path("/proc/meminfo"),
+        *,
+        disk_paths: Sequence[str] = DEFAULT_DISK_PATHS,
+        statvfs: Callable[[str], Any] | None = None,
+        stat: Callable[[str], Any] | None = None,
+        hostname: Callable[[], str] | None = None,
+        disk_warn_pct: float = 85.0,
+        disk_warn_free_gb: float = 5.0,
+        history_maxlen: int = 360,
+        history_min_interval_s: float = 10.0,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._stat_path = proc_stat_path
+        self._meminfo = meminfo_path
+        self._disk_paths = tuple(disk_paths)
+        self._statvfs = statvfs
+        self._stat = stat
+        self._hostname = hostname or socket.gethostname
+        self._warn_pct = disk_warn_pct
+        self._warn_free = disk_warn_free_gb
+        self._history = TelemetryHistory(history_maxlen, history_min_interval_s, clock)
+        self._prev: tuple[int, int] | None = None
+        self._lock = threading.Lock()
+
+    def _cpu_totals(self) -> tuple[int, int] | None:
+        text = _read_text(self._stat_path)
+        if not text:
+            return None
+        for line in text.splitlines():
+            parts = line.split()
+            if parts and parts[0] == "cpu":
+                try:
+                    vals = [int(p) for p in parts[1:]]
+                except ValueError:
+                    return None
+                if len(vals) < 4:
+                    return None
+                idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+                return sum(vals[:8]), idle
+        return None
+
+    def _cpu_pct(self) -> float | None:
+        with self._lock:
+            cur = self._cpu_totals()
+            prev = self._prev
+            if cur is not None:
+                self._prev = cur
+        if cur is None or prev is None:
+            return None
+        dt = cur[0] - prev[0]
+        if dt <= 0:
+            return None
+        busy = dt - (cur[1] - prev[1])
+        return round(min(100.0, max(0.0, busy / dt * 100.0)), 2)
+
+    def sample(self) -> HostTelemetrySnapshot:
+        try:
+            try:
+                host = self._hostname()
+            except Exception:  # noqa: BLE001
+                host = ""
+            cpu = self._cpu_pct()
+            mem = _read_meminfo(self._meminfo)
+            total = mem.get("MemTotal")
+            avail = mem.get("MemAvailable")
+            used = total - avail if total is not None and avail is not None else None
+            mem_pct = _pct(used, total)
+            swap_total = mem.get("SwapTotal")
+            swap_free = mem.get("SwapFree")
+            swap_pct = (
+                _pct(max(0, swap_total - swap_free), swap_total)
+                if swap_total is not None and swap_free is not None
+                else None
+            )
+            disks = sample_disks(
+                self._disk_paths,
+                statvfs=self._statvfs,
+                stat=self._stat,
+                disk_warn_pct=self._warn_pct,
+                disk_warn_free_gb=self._warn_free,
+            )
+            if cpu is None and total is None and swap_pct is None and not disks:
+                return HostTelemetrySnapshot(
+                    available=False,
+                    hostname=host,
+                    checked_utc=utc_now(),
+                    error="no host metrics readable",
+                )
+            history = self._history.record(cpu, mem_pct, swap_pct, _max_disk_pct(disks))
+            return HostTelemetrySnapshot(
+                available=True,
+                hostname=host,
+                cpu_pct=cpu,
+                mem_used_mb=_mb(used),
+                mem_limit_mb=_mb(total),
+                mem_pct=mem_pct,
+                swap_pct=swap_pct,
+                disks=disks,
+                disk_pressure=any(d.low_disk for d in disks),
+                history=history,
+                checked_utc=utc_now(),
+            )
+        except Exception:  # noqa: BLE001 - contract: never raise
+            return HostTelemetrySnapshot(
+                available=False, checked_utc=utc_now(), error="host telemetry sampling failed"
             )
 
 
