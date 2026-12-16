@@ -5,8 +5,8 @@
       "viewport": "1440x900",
       "label": "Desktop",
       "screenshot_path": "desktop.png",
-      "sha256": "9c5be7a692f34d880ef4a8a58b1d62013f625d83c30229513a8d51d22286c4b6",
-      "size_bytes": 197645,
+      "sha256": "b931639f24ded6da170b1e19737eaa451d25b559ff2c7840ba1cf1001178ae55",
+      "size_bytes": 198867,
       "console_errors": [],
       "page_errors": [],
       "axe_violations": []
@@ -16,8 +16,8 @@
       "viewport": "390x844",
       "label": "Mobile",
       "screenshot_path": "mobile.png",
-      "sha256": "5ebf9ce6654d2a2bad202c55d3b37a33dd12d41e51667d3c5c7a4af1b7568b10",
-      "size_bytes": 239569,
+      "sha256": "45509f45dcfc91efffb17f4760843ee1bd39886549ca8d970e61abb881cd7abe",
+      "size_bytes": 239523,
       "console_errors": [],
       "page_errors": [],
       "axe_violations": []
@@ -27,8 +27,8 @@
       "viewport": "1440x900",
       "label": "Fleet Desktop",
       "screenshot_path": "fleet-desktop.png",
-      "sha256": "ff45bbb5a24f37399a35c11f1ca9567c9888d3d37515b99de303483fb99da23d",
-      "size_bytes": 94832,
+      "sha256": "d02611ca54a8e0c640cbb13ade1bc67b7738d29e84c2da2e39d42cea08128985",
+      "size_bytes": 94944,
       "console_errors": [],
       "page_errors": [],
       "axe_violations": []
@@ -38,8 +38,8 @@
       "viewport": "390x844",
       "label": "Fleet Mobile",
       "screenshot_path": "fleet-mobile.png",
-      "sha256": "bbd2c42e322cf8d128360215da54d4b2d9a244a0ca45faf35674ad99655997e2",
-      "size_bytes": 117882,
+      "sha256": "479a25e8941ddd45a3199e5cdbbef1590acd3215c4ff978810ab7e0935284576",
+      "size_bytes": 117983,
       "console_errors": [],
       "page_errors": [],
       "axe_violations": []
