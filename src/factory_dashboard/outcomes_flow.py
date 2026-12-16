@@ -33,7 +33,7 @@ _POINTS = {"XS": 0.5, "S": 1.0, "M": 2.0, "L": 4.0, "XL": 8.0}
 
 @dataclass(frozen=True)
 class TrackDependency:
-    """One period of a tracks edge with removal, shipment, and frozen plan data."""
+    """One period of a tracks edge with removal, shipment, and plan data."""
 
     convoy_id: str
     bead_id: str
@@ -43,6 +43,7 @@ class TrackDependency:
     shipped_points: float | None = None
     shipped_at: str = ""
     planned_points: float | None = None
+    observed_points: float | None = None
 
 
 @dataclass(frozen=True)
@@ -98,6 +99,7 @@ class _TrackInterval:
     shipped_points: float | None = None
     shipped_at: dt.datetime | None = None
     planned_points: float | None = None
+    observed_points: float | None = None
 
 
 type _TrackIntervals = dict[tuple[str, dt.datetime], _TrackInterval]
@@ -328,6 +330,9 @@ def _track_history(
         weight = edge.planned_points
         if weight is not None and math.isfinite(weight) and weight > 0:
             interval.planned_points = weight
+        weight = edge.observed_points
+        if weight is not None and math.isfinite(weight) and weight > 0:
+            interval.observed_points = weight
     for key, bead in beads.items():
         if bead.issue_type not in _SCOPE_TYPES:
             continue
@@ -460,11 +465,19 @@ def _convoys(
         shipped, shipped_points = _convoy_shipments(bead.tracks, recorded, deliveries, points, now)
         convoy_points = {}
         for child, interval in planned.items():
-            weight = interval.planned_points or points.get(child) or shipped_points.get(child)
+            weight = (
+                interval.planned_points
+                or points.get(child)
+                or interval.observed_points
+                or shipped_points.get(child)
+            )
             if weight is not None:
                 convoy_points[child] = weight
                 if frozen:
                     interval.planned_points = weight
+                    interval.observed_points = None
+                else:
+                    interval.observed_points = weight
         shipped_original = original & shipped.keys()
         planned_pts = _sum_points(original, convoy_points)
         shipped_pts = _sum_points(shipped_original, convoy_points)
@@ -472,7 +485,7 @@ def _convoys(
         remaining_pts = _sum_points(remaining, points)
         completed = bead.closed
         if bead.status != "closed":
-            required = original | bead.tracks.keys()
+            required = original | bead.tracks.keys() | shipped.keys()
             dates = [when for child in required if (when := shipped.get(child)) is not None]
             completed = (
                 max(dates) if dates and len(dates) == len(required) and not remaining else None
@@ -780,6 +793,7 @@ def build_flow_capacity(
                 shipped_points=interval.shipped_points,
                 shipped_at=_iso(interval.shipped_at),
                 planned_points=interval.planned_points,
+                observed_points=interval.observed_points,
             )
             for convoy, recorded in sorted(history.items())
             for (child, linked), interval in sorted(recorded.items())

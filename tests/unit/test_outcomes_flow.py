@@ -398,6 +398,30 @@ def test_fully_shipped_open_convoy_contributes_lead_time(with_added_work: bool) 
     assert retained.convoys[0].lead_time_s == expected
 
 
+def test_convoy_lead_time_retains_last_shipment_after_added_work_is_unlinked() -> None:
+    original = _edge("tracks", "a", 10)
+    added = _edge("tracks", "b", 70)
+    convoy = _bead("convoy", issue_type="convoy", dependencies=[original, added])
+    shipped = _bead("a", status="closed", closed_at=_ts(45))
+    added_shipment = _bead("b", status="closed", closed_at=_ts(120))
+    completed = build_flow_capacity(
+        [convoy, shipped, added_shipment],
+        merged_at={"a": _ts(44), "b": _ts(119)},
+        now_utc=BASE + dt.timedelta(minutes=120),
+    )
+    assert completed.convoys[0].lead_time_s == 7200
+
+    after_unlink = build_flow_capacity(
+        [{**convoy, "dependencies": [original]}, shipped, added_shipment],
+        track_history=completed.track_history,
+        now_utc=BASE + dt.timedelta(minutes=125),
+    )
+    rollup = after_unlink.convoys[0]
+    assert (rollup.shipped_original, rollup.shipped, rollup.added_creep) == (1, 2, 1)
+    assert rollup.lead_time_s == 7200
+    assert after_unlink.stage_timings[-1] == completed.stage_timings[-1]
+
+
 @pytest.mark.parametrize(("delivered_at", "expected"), [(70, 100), (180, 0), (240, 100)])
 def test_convoy_relink_checks_delivery_against_each_track_interval(
     delivered_at: int, expected: int
@@ -429,20 +453,32 @@ def test_convoy_relink_checks_delivery_against_each_track_interval(
     assert rollup.lead_time_s == (delivered_at * 60 if expected == 100 else None)
 
 
-def test_convoy_preserves_known_planned_points_after_unshipped_bead_is_deleted() -> None:
+@pytest.mark.parametrize("last_seen_minutes", [59, 60, 90])
+def test_convoy_preserves_known_planned_points_after_unshipped_bead_is_deleted(
+    last_seen_minutes: int,
+) -> None:
     links = [_edge("tracks", "a"), _edge("tracks", "b")]
     convoy = _bead("convoy", issue_type="convoy", dependencies=links)
     shipped = _bead("a", status="closed", closed_at=_ts(50), effort_tier="S")
-    pending = _bead("b", effort_tier="L")
-    frozen = build_flow_capacity(
-        [convoy, shipped, pending], merged_at={"a": _ts(49)}, now_utc=BASE + dt.timedelta(hours=1)
+    pending = _bead("b", effort_tier="M")
+    initial = build_flow_capacity(
+        [convoy, shipped, pending],
+        merged_at={"a": _ts(49)},
+        now_utc=BASE + dt.timedelta(minutes=58),
     )
-    assert frozen.convoys[0].weighted_say_do_pct == 20
+    assert initial.convoys[0].weighted_say_do_pct == pytest.approx(100 / 3)
+
+    before_deletion = build_flow_capacity(
+        [convoy, shipped, {**pending, "effort_tier": "L"}],
+        track_history=initial.track_history,
+        now_utc=BASE + dt.timedelta(minutes=last_seen_minutes),
+    )
+    assert before_deletion.convoys[0].weighted_say_do_pct == 20
 
     after_deletion = build_flow_capacity(
         [{**convoy, "dependencies": links[:1]}, shipped],
-        track_history=frozen.track_history,
-        now_utc=NOW,
+        track_history=before_deletion.track_history,
+        now_utc=BASE + dt.timedelta(minutes=max(61, last_seen_minutes + 1)),
     )
     rollup = after_deletion.convoys[0]
     assert (rollup.planned_original, rollup.descoped) == (2, 1)
