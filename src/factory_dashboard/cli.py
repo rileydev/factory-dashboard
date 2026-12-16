@@ -29,11 +29,9 @@ DEFAULT_UNIT_NAME = "factory-dashboard.service"
 DEFAULT_FLEET_UNIT_NAME = "factory-fleet-dashboard.service"
 DEFAULT_FLEET_PORT = 8375
 DEFAULT_FLEET_ENV_FILE = "/etc/factory-fleet-dashboard/env"
-_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._][A-Za-z0-9._-]*$")
-_GIT_REMOTE_RE = re.compile(
-    r"^(?:git@github\.com:|https://github\.com/|ssh://git@github\.com/)"
-    r"([A-Za-z0-9][A-Za-z0-9._-]*)/([A-Za-z0-9._][A-Za-z0-9._-]*?)(?:\.git)?/?$"
-)
+_REPO_SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+")
+_GIT_REMOTE_PREFIX_RE = re.compile(r"git@github\.com:|https://github\.com/|ssh://git@github\.com/")
+_FLEET_UNIT_NAME_RE = re.compile(r"[A-Za-z0-9:_.\\-]+(?:@[A-Za-z0-9:_.@\\-]*)?\.service")
 _RUNTIME_CONFIG_FIELDS = (
     "branch_prefix",
     "pr_cache_ttl_s",
@@ -109,6 +107,10 @@ def _validated_coder_url(raw: str) -> str:
     return url
 
 
+def _valid_repo_slug(slug: str) -> bool:
+    return _REPO_SLUG_RE.fullmatch(slug) is not None and not slug.endswith(("/.", "/.."))
+
+
 def _read_drain_repo_slug(state_dir: Path) -> str:
     try:
         dir_fd = os.open(state_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -129,12 +131,12 @@ def _read_drain_repo_slug(state_dir: Path) -> str:
             return ""
         with os.fdopen(fd, "rb", closefd=False) as fh:
             data = json.loads(fh.read(1_048_576).decode("utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return ""
     finally:
         os.close(fd)
     slug = data.get("repo_slug") if isinstance(data, dict) else None
-    if isinstance(slug, str) and _REPO_SLUG_RE.fullmatch(slug):
+    if isinstance(slug, str) and _valid_repo_slug(slug):
         return slug
     return ""
 
@@ -158,8 +160,11 @@ def infer_repo_slug(
         url = str(proc.stdout).strip()
     except (OSError, subprocess.SubprocessError, ValueError):
         return ""
-    match = _GIT_REMOTE_RE.fullmatch(url)
-    return f"{match.group(1)}/{match.group(2)}" if match else ""
+    match = _GIT_REMOTE_PREFIX_RE.match(url)
+    if match is None:
+        return ""
+    slug = url[match.end() :].removesuffix("/").removesuffix(".git")
+    return slug if _valid_repo_slug(slug) else ""
 
 
 def resolve_config(
@@ -183,9 +188,11 @@ def resolve_config(
     hosts = tuple(h.strip() for h in str(hosts_raw).split(",") if h.strip())
     state_dir = Path(_pick(args.state_dir, env, "GC_DRAIN_STATE_DIR", base.state_dir))
     repo_dir = Path(_pick(args.repo_dir, env, "FACTORY_DASHBOARD_REPO_DIR", base.repo_dir))
-    repo_slug = _pick(args.repo_slug, env, "FACTORY_DASHBOARD_REPO_SLUG", base.repo_slug)
-    if args.repo_slug is None and not repo_slug and not fleet:
-        repo_slug = infer_repo_slug(state_dir, repo_dir)
+    repo_slug = args.repo_slug
+    if repo_slug is None:
+        repo_slug = env.get("FACTORY_DASHBOARD_REPO_SLUG")
+    if repo_slug is None:
+        repo_slug = base.repo_slug if fleet else infer_repo_slug(state_dir, repo_dir)
     base_path = _pick(args.base_path, env, "FACTORY_DASHBOARD_BASE_PATH", base.base_path)
     path_owner, path_name = parse_coder_base_path(base_path)
     workspace_id = _pick(args.workspace_id, env, "CODER_WORKSPACE_ID", "")
@@ -338,7 +345,7 @@ def _write_unit(
 ) -> Path:
     target_dir.mkdir(parents=True, exist_ok=True)
     target = target_dir / unit_name
-    fd, tmp_name = tempfile.mkstemp(dir=target_dir, prefix=f".{unit_name}.", suffix=".tmp")
+    fd, tmp_name = tempfile.mkstemp(dir=target_dir, prefix=".factory-dashboard-", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(content)
@@ -445,7 +452,8 @@ def install_fleet_systemd_unit(
     runner: Callable[..., Any] | None = None,
 ) -> Path:
     """Atomically write the fleet user unit and reload systemd if available."""
-    _validate_unit_name(unit_name)
+    if len(unit_name) > 255 or _FLEET_UNIT_NAME_RE.fullmatch(unit_name) is None:
+        raise ValueError(f"invalid systemd unit name: {unit_name!r}")
     target_dir = unit_dir if unit_dir is not None else Path.home() / ".config/systemd/user"
     content = render_fleet_systemd_unit(
         config, python_executable=python_executable, env_file=env_file
@@ -456,9 +464,13 @@ def install_fleet_systemd_unit(
 def format_tailscale_serve_instructions(config: DashboardConfig, *, https_port: int = 8443) -> str:
     """Return a concise operator snippet exposing the loopback fleet dashboard."""
     return (
-        "Expose the fleet dashboard to your tailnet (run on this host):\n"
+        "Run these commands on the fleet host to configure Tailscale Serve.\n"
         f"  tailscale serve --bg --https={https_port} http://127.0.0.1:{config.port}\n"
         "  tailscale serve status\n"
+        "Re-run your --install-fleet-systemd command with this option, using the DNS name\n"
+        "shown by tailscale serve status.\n"
+        "  --allowed-hosts '<tailnet-dns-name>'\n"
+        "Keep any existing hosts in the comma-separated list, then restart the fleet service.\n"
     )
 
 

@@ -15,15 +15,22 @@ import pytest
 
 from factory_dashboard import cli
 from factory_dashboard.models import DashboardConfig
+from factory_dashboard.security import build_security_policy, validate_host_headers
 
 TOKEN = "tok-SENTINEL-coder-123"
 LLM = "sk-SENTINEL-litellm-456"
 
 
 @pytest.fixture(autouse=True)
-def _no_infer(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
-    if "real_infer" not in request.keywords:
-        monkeypatch.setattr(cli, "infer_repo_slug", lambda *_a, **_k: "")
+def _stub_git(monkeypatch: pytest.MonkeyPatch) -> None:
+    run = subprocess.run
+
+    def run_without_git(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if command[0] == "git":
+            return subprocess.CompletedProcess(command, 1, stdout="", stderr="")
+        return run(command, **kwargs)
+
+    monkeypatch.setattr(cli.subprocess, "run", run_without_git)
 
 
 def _args(*argv: str):
@@ -396,7 +403,9 @@ def test_main_real_ephemeral_server(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(cli, "create_server", make)
     monkeypatch.setattr(cli.signal, "signal", lambda *_a: None)
-    assert cli.main(["--port", "0"], env={}) == 0
+    assert (
+        cli.main(["--port", "0"], env={"CODER_URL": "https://coder.example/?tenant=staging"}) == 0
+    )
     assert created
 
 
@@ -405,7 +414,7 @@ def test_python_m_dry_run() -> None:
     env = {k: v for k, v in os.environ.items() if not k.startswith(("FACTORY_DASHBOARD_", "GC_"))}
     env["PYTHONPATH"] = str(root / "src")
     proc = subprocess.run(
-        [sys.executable, "-m", "factory_dashboard", "--dry-run"],
+        [sys.executable, "-m", "factory_dashboard", "--dry-run", "--repo-slug", ""],
         capture_output=True,
         text=True,
         env=env,
@@ -436,23 +445,33 @@ def _git(url: str, rc: int = 0) -> Any:
     return lambda *_a, **_k: _Proc(url + "\n", rc)
 
 
-@pytest.mark.real_infer
-def test_infer_from_drain_status(tmp_path: Path) -> None:
-    (tmp_path / "drain-status.json").write_text(json.dumps({"repo_slug": "own/repo"}))
-    boom = pytest.fail
-    assert cli.infer_repo_slug(tmp_path, tmp_path, runner=boom) == "own/repo"
+@pytest.mark.parametrize("slug", ["own/repo", "own/-repo", "own/.github"])
+def test_infer_from_drain_status(tmp_path: Path, slug: str) -> None:
+    (tmp_path / "drain-status.json").write_text(json.dumps({"repo_slug": slug}))
+    assert cli.infer_repo_slug(tmp_path, tmp_path, runner=pytest.fail) == slug
 
 
-@pytest.mark.real_infer
 @pytest.mark.parametrize(
-    "content", ["not json", "[]", '{"repo_slug": "bad slug"}', '{"repo_slug": 3}']
+    "content",
+    [
+        pytest.param("[" * 10_000 + "]" * 10_000, id="deeply-nested"),
+        "not json",
+        "[]",
+        '{"repo_slug": "bad slug"}',
+        '{"repo_slug": "a/."}',
+        '{"repo_slug": "a/.."}',
+        '{"repo_slug": 3}',
+    ],
 )
-def test_infer_malformed_falls_back_to_git(tmp_path: Path, content: str) -> None:
+def test_infer_malformed_falls_back_to_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str
+) -> None:
     (tmp_path / "drain-status.json").write_text(content)
-    assert cli.infer_repo_slug(tmp_path, tmp_path, runner=_git("git@github.com:a/b.git")) == "a/b"
+    monkeypatch.setattr(cli.subprocess, "run", _git("git@github.com:a/b.git"))
+    cfg = cli.resolve_config(_args("--state-dir", str(tmp_path), "--repo-dir", str(tmp_path)), {})
+    assert cfg.repo_slug == "a/b"
 
 
-@pytest.mark.real_infer
 def test_infer_symlink_and_nonregular(tmp_path: Path) -> None:
     real = tmp_path / "real.json"
     real.write_text('{"repo_slug": "evil/link"}')
@@ -463,30 +482,32 @@ def test_infer_symlink_and_nonregular(tmp_path: Path) -> None:
     assert cli.infer_repo_slug(other, other, runner=_git("")) == ""
 
 
-@pytest.mark.real_infer
 @pytest.mark.parametrize(
-    "url",
+    ("url", "slug"),
     [
-        "git@github.com:a/b.git",
-        "git@github.com:a/b",
-        "https://github.com/a/b.git",
-        "https://github.com/a/b",
-        "ssh://git@github.com/a/b.git",
+        ("git@github.com:a/b.git", "a/b"),
+        ("git@github.com:a/b", "a/b"),
+        ("https://github.com/a/b.git", "a/b"),
+        ("https://github.com/a/b/", "a/b"),
+        ("ssh://git@github.com/a/b.git", "a/b"),
+        ("https://github.com/a/.github.git", "a/.github"),
+        ("https://github.com/a/-repo.git", "a/-repo"),
+        ("https://github.com/a/.", ""),
+        ("https://github.com/a/..", ""),
     ],
 )
-def test_infer_git_urls(tmp_path: Path, url: str) -> None:
+def test_infer_git_urls(tmp_path: Path, url: str, slug: str) -> None:
     seen: list[Any] = []
 
     def runner(cmd: Any, **kw: Any) -> _Proc:
         seen.append((cmd, kw))
         return _Proc(url)
 
-    assert cli.infer_repo_slug(tmp_path, tmp_path, runner=runner) == "a/b"
-    assert seen[0][0][:3] == ["git", "-C", str(tmp_path)]
+    assert cli.infer_repo_slug(tmp_path, tmp_path, runner=runner) == slug
+    assert seen[0][0] == ["git", "-C", str(tmp_path), "remote", "get-url", "origin"]
     assert seen[0][1]["timeout"] == 3
 
 
-@pytest.mark.real_infer
 def test_infer_git_failures(tmp_path: Path) -> None:
     assert cli.infer_repo_slug(tmp_path, tmp_path, runner=_git("git@github.com:a/b", 1)) == ""
     assert cli.infer_repo_slug(tmp_path, tmp_path, runner=_git("https://example.com/a/b")) == ""
@@ -652,11 +673,33 @@ def test_install_fleet_unit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     assert calls[0][0] == ["systemctl", "--user", "daemon-reload"]
 
 
-@pytest.mark.parametrize("name", ["x", "../x.service", "a/b.service", ".service"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "x",
+        "../x.service",
+        "a/b.service",
+        ".service",
+        "fleet east.service",
+        "@east.service",
+        "x" * 248 + ".service",
+    ],
+)
 def test_install_fleet_rejects_bad_names(tmp_path: Path, name: str) -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="invalid systemd unit name"):
         cli.install_fleet_systemd_unit(_fleet_cfg(), unit_dir=tmp_path, unit_name=name)
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "name", [r"fleet\x20east.service", "fleet@east.service", "x" * 247 + ".service"]
+)
+def test_install_fleet_accepts_valid_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    monkeypatch.setattr(cli.shutil, "which", lambda _n: None)
+    path = cli.install_fleet_systemd_unit(_fleet_cfg(), unit_dir=tmp_path, unit_name=name)
+    assert path.name == name and path.is_file()
 
 
 def test_main_print_fleet_unit(capsys: pytest.CaptureFixture[str]) -> None:
@@ -739,6 +782,32 @@ def test_main_install_fleet(
     assert exc.value.code == 2
 
 
+def test_tailscale_reinstall_allows_advertised_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cli.Path, "home", classmethod(lambda _c: tmp_path))
+    monkeypatch.setattr(cli.shutil, "which", lambda _n: None)
+    flags = ["--install-fleet-systemd"]
+    host = "fleet.example-tailnet.ts.net"
+    unit = tmp_path / ".config/systemd/user/factory-fleet-dashboard.service"
+
+    def check_host() -> tuple[int | None, str, str]:
+        command = next(
+            line for line in unit.read_text().splitlines() if line.startswith("ExecStart=")
+        )
+        argv = shlex.split(command.removeprefix("ExecStart="))
+        config = cli.resolve_config(_args(*argv[3:]), {})
+        return validate_host_headers([f"{host}:8443"], build_security_policy(config))
+
+    assert cli.main(flags, env={}) == 0
+    instructions = capsys.readouterr().out
+    assert check_host()[:2] == (421, "host_not_allowed")
+    option = next(line.strip() for line in instructions.splitlines() if "--allowed-hosts " in line)
+    assert option == "--allowed-hosts '<tailnet-dns-name>'"
+    assert cli.main([*flags, *shlex.split(option.replace("<tailnet-dns-name>", host))], env={}) == 0
+    assert check_host() == (None, host, "")
+
+
 def test_main_install_fleet_reload_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -770,7 +839,6 @@ def test_main_dispatches_to_fleet_server(monkeypatch: pytest.MonkeyPatch) -> Non
     assert server.shutdown_called and server.closed
 
 
-@pytest.mark.real_infer
 def test_infer_symlinked_state_dir_rejected(tmp_path: Path) -> None:
     real = tmp_path / "real"
     real.mkdir()
@@ -780,19 +848,15 @@ def test_infer_symlinked_state_dir_rejected(tmp_path: Path) -> None:
     assert cli.infer_repo_slug(link, tmp_path, runner=_git("")) == ""
 
 
-@pytest.mark.real_infer
-def test_infer_dot_github_repo(tmp_path: Path) -> None:
-    (tmp_path / "drain-status.json").write_text('{"repo_slug": "example/.github"}')
-    assert cli.infer_repo_slug(tmp_path, tmp_path, runner=_git("")) == "example/.github"
-    other = tmp_path / "o"
-    other.mkdir()
-    url = "https://github.com/example/.github.git"
-    assert cli.infer_repo_slug(other, other, runner=_git(url)) == "example/.github"
-
-
 def test_explicit_empty_repo_slug_disables_inference(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(cli, "infer_repo_slug", lambda *_a, **_k: "x/y")
-    assert cli.resolve_config(_args("--repo-slug", ""), {}).repo_slug == ""
+    monkeypatch.setattr(cli, "infer_repo_slug", lambda *_a: pytest.fail("unexpected inference"))
+    assert (
+        cli.resolve_config(
+            _args("--repo-slug", ""), {"FACTORY_DASHBOARD_REPO_SLUG": "a/b"}
+        ).repo_slug
+        == ""
+    )
+    assert cli.resolve_config(_args(), {"FACTORY_DASHBOARD_REPO_SLUG": ""}).repo_slug == ""
 
 
 def test_fleet_unit_persists_supervisor_toml() -> None:
