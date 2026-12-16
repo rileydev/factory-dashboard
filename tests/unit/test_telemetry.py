@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import threading
 import urllib.error
 from pathlib import Path
 from typing import Any
@@ -506,3 +507,144 @@ def test_partial_cgroup_memory_uses_consistent_host_readings(tmp_path: Path, mis
     (root / f"memory.swap.{missing}").unlink()
     res = sampler.sample()
     assert (res.swap_limit_mb, res.swap_used_mb, res.swap_pct) == (2048.0, 1024.0, 50.0)
+
+
+def test_standalone_first_sample_cpu_none(tmp_path: Path) -> None:
+    root = _cgroup(tmp_path, 1_000_000)
+    s = CgroupTelemetrySampler(root, tmp_path / "none", clock=lambda: 1.0)
+    assert s.sample().cpu_pct is None
+
+
+def test_prime_then_sample_numeric(tmp_path: Path) -> None:
+    root = _cgroup(tmp_path, 1_000_000)
+    t = [100.0]
+    s = CgroupTelemetrySampler(root, tmp_path / "none", clock=lambda: t[0])
+    s.prime()
+    _cgroup(tmp_path, 3_000_000)
+    t[0] = 102.0
+    assert s.sample().cpu_pct == 50.0
+    # rapid back-to-back (dt == 0) reuses the last finite value
+    assert s.sample().cpu_pct == 50.0
+
+
+def test_prime_records_baseline_at_same_timestamp(tmp_path: Path) -> None:
+    root = _cgroup(tmp_path, 0)
+    _write(root, "cpu.max", "max 100000\n")
+    t = [0.0]
+    sampler = CgroupTelemetrySampler(root, tmp_path / "none", clock=lambda: t[0])
+    assert sampler.sample().cpu_pct is None
+
+    t[0] = 1.0
+    _write(root, "cpu.stat", "usage_usec 500000\n")
+    assert sampler.sample().cpu_pct == 50.0
+
+    _write(root, "cpu.stat", "usage_usec 750000\n")
+    sampler.prime()
+    _write(root, "cpu.stat", "usage_usec 875000\n")
+    assert sampler.sample().cpu_pct == 50.0
+
+    t[0] = 2.0
+    _write(root, "cpu.stat", "usage_usec 1000000\n")
+    assert sampler.sample().cpu_pct == 25.0
+
+
+def test_prime_never_raises(tmp_path: Path) -> None:
+    CgroupTelemetrySampler(tmp_path / "nope", tmp_path / "x").prime()
+
+
+def test_warm_prime_idempotent_and_warms(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = _cgroup(tmp_path, 1_000_000)
+    t = [100.0]
+    s = CgroupTelemetrySampler(root, tmp_path / "none", clock=lambda: t[0])
+    prime = s.prime
+    prime_threads: list[threading.Thread] = []
+
+    def record_prime() -> None:
+        prime_threads.append(threading.current_thread())
+        prime()
+
+    monkeypatch.setattr(s, "prime", record_prime)
+    release_worker = threading.Event()
+    stop = threading.Event()
+    monkeypatch.setattr(stop, "wait", lambda delay: not release_worker.wait(delay))
+
+    first = s.warm_prime(delay_s=5.0, stop_event=stop)
+    assert first is not None
+    _cgroup(tmp_path, 1_500_000)
+    t[0] = 101.0
+    second = s.warm_prime(delay_s=5.0, stop_event=stop)
+    _cgroup(tmp_path, 3_000_000)
+    t[0] = 102.0
+    release_worker.set()
+    first.join(5)
+
+    assert prime_threads == [threading.current_thread()]
+    assert first is second and first.daemon
+    assert not first.is_alive()
+    assert s._warm_thread is first
+    assert s._warm_snapshot is not None and s._warm_snapshot.cpu_pct == 50.0
+    assert s.sample().cpu_pct == 50.0
+
+
+def test_warm_prime_start_failure_allows_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _cgroup(tmp_path, 1_000_000)
+    s = CgroupTelemetrySampler(root, tmp_path / "none", clock=lambda: 1.0)
+    real_start = threading.Thread.start
+
+    def boom(self: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", boom)
+    assert s.warm_prime(delay_s=0.0) is None
+    assert s._warm_thread is None
+    monkeypatch.setattr(threading.Thread, "start", real_start)
+    retry = s.warm_prime(delay_s=0.0)
+    assert retry is not None
+    retry.join(2)
+    assert not retry.is_alive()
+
+
+def test_warm_prime_stop_event_cancels(tmp_path: Path) -> None:
+    root = _cgroup(tmp_path, 1_000_000)
+    s = CgroupTelemetrySampler(root, tmp_path / "none", clock=lambda: 1.0)
+    stop = threading.Event()
+    thread = s.warm_prime(delay_s=60.0, stop_event=stop)
+    assert thread is not None and thread.is_alive()
+    stop.set()
+    thread.join(2)
+    assert not thread.is_alive()
+    assert s._warm_snapshot is None
+
+
+def test_service_warm_prime_delegates(tmp_path: Path) -> None:
+    root = _cgroup(tmp_path, 1_000_000)
+    svc = TelemetryService(
+        tmp_path, sampler=CgroupTelemetrySampler(root, tmp_path / "none", clock=lambda: 1.0)
+    )
+    thread = svc.warm_prime(delay_s=0.0)
+    assert thread is not None
+    thread.join(2)
+
+
+def test_concurrent_sample_thread_safety(tmp_path: Path) -> None:
+    root = _cgroup(tmp_path, 1_000_000)
+    s = CgroupTelemetrySampler(root, tmp_path / "none")
+    results: list[Any] = []
+    errors: list[BaseException] = []
+
+    def work() -> None:
+        try:
+            for _ in range(50):
+                results.append(s.sample())
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=work) for _ in range(8)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(10)
+    assert not errors
+    assert len(results) == 400 and all(r.available for r in results)
