@@ -7,6 +7,7 @@ import errno
 import json
 import math
 import os
+import re
 import stat
 from collections import Counter, deque
 from collections.abc import Callable, Iterator
@@ -22,10 +23,16 @@ from factory_dashboard.models import (
     DrainSnapshot,
     RunRecord,
     ShepherdPR,
+    WaveBabysittingStats,
     WorkerSlot,
 )
 
 type JsonObject = dict[str, object]
+
+_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_LOG_TIMESTAMP = re.compile(rb"^\[([0-9T:.+Z-]+)\]\s*")
+_WAVE_STOP = re.compile(rb"^STOP \((paused|budget_stop|circuit_breaker_stop)(?=[\s)])")
+_WAVE_EVENT = re.compile(rb"^(drain\.pause|budget_stop|circuit_breaker_stop)(?=[\s:(]|$)")
 
 
 def infer_worker_model(lane: str, state: str) -> str:
@@ -38,6 +45,21 @@ def infer_worker_model(lane: str, state: str) -> str:
     if state in {"building", "full_sweep"} or state.startswith(("fast_verify_", "draft_polish_")):
         return "gpt-6.2-sol:xhigh" if thorough else "claude-sonnet-5-5:medium"
     return ""
+
+
+@contextmanager
+def _open_directory(path: Path) -> Iterator[int]:
+    """Open every component without following symlinks."""
+    root, *parts = path.absolute().parts
+    fd = os.open(root, _DIRECTORY_FLAGS)
+    try:
+        for part in parts:
+            child = os.open(part, _DIRECTORY_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
 
 
 @contextmanager
@@ -218,34 +240,83 @@ def _draft_polish(value: JsonObject) -> tuple[DraftPolishEntry, ...]:
     return tuple(entries)
 
 
-def _run_records(directory_fd: int) -> Iterator[RunRecord]:
+def _run_entries(directory_fd: int, *, require_complete: bool = False) -> Iterator[JsonObject]:
     try:
         with _open_file(directory_fd, "drain-runs.jsonl") as stream:
             for line in stream:
                 entry = _decode_object(line)
-                if not entry:
-                    continue
-                bead_id = _text(entry.get("bead_id"))
-                outcome = _text(entry.get("outcome"))
-                if not bead_id or not outcome:
-                    continue
-                yield RunRecord(
-                    ts_utc=_text(entry.get("ts_utc")),
-                    bead_id=bead_id,
-                    title=_text(entry.get("title")),
-                    status=_text(entry.get("status")),
-                    outcome=outcome,
-                    lane=_text(entry.get("lane")),
-                    cost_usd=_number(entry.get("cost_usd")) or 0.0,
-                    wall_s=_number(entry.get("wall_s")) or 0.0,
-                    pr_url=_text(entry.get("pr_url")),
-                    merge_sha=_text(entry.get("merge_sha")),
-                    docs_sync=_text(entry.get("docs_sync")),
-                    is_resume=entry.get("is_resume") is True,
-                    failure_reason=_text(entry.get("failure_reason")),
-                )
+                if entry and _text(entry.get("bead_id")) and _text(entry.get("outcome")):
+                    yield entry
+                elif require_complete and line.strip():
+                    raise ValueError("Invalid drain run record")
     except OSError:
-        return
+        if require_complete:
+            raise
+
+
+def _run_records(directory_fd: int) -> Iterator[RunRecord]:
+    for entry in _run_entries(directory_fd):
+        yield RunRecord(
+            ts_utc=_text(entry.get("ts_utc")),
+            bead_id=_text(entry.get("bead_id")),
+            title=_text(entry.get("title")),
+            status=_text(entry.get("status")),
+            outcome=_text(entry.get("outcome")),
+            lane=_text(entry.get("lane")),
+            cost_usd=_number(entry.get("cost_usd")) or 0.0,
+            wall_s=_number(entry.get("wall_s")) or 0.0,
+            pr_url=_text(entry.get("pr_url")),
+            merge_sha=_text(entry.get("merge_sha")),
+            docs_sync=_text(entry.get("docs_sync")),
+            is_resume=entry.get("is_resume") is True,
+            failure_reason=_text(entry.get("failure_reason")),
+        )
+
+
+def read_wave_babysitting(
+    state_dir: Path,
+    *,
+    start_utc: dt.datetime | None = None,
+    end_utc: dt.datetime | None = None,
+) -> WaveBabysittingStats:
+    """Count drain log events, optionally within a half-open wave time window."""
+    if start_utc is not None and start_utc.tzinfo is None:
+        start_utc = start_utc.replace(tzinfo=dt.UTC)
+    if end_utc is not None and end_utc.tzinfo is None:
+        end_utc = end_utc.replace(tzinfo=dt.UTC)
+    counts: Counter[bytes] = Counter()
+    pending_stops: set[bytes] = set()
+    try:
+        with _open_directory(state_dir) as directory_fd:
+            with _open_file(directory_fd, "drain.log") as stream:
+                for line in stream:
+                    header = _LOG_TIMESTAMP.match(line)
+                    message = line[header.end() :] if header else line
+                    if start_utc is not None or end_utc is not None:
+                        timestamp = _timestamp(header[1].decode("ascii")) if header else None
+                        if (
+                            timestamp is None
+                            or (start_utc and timestamp < start_utc)
+                            or (end_utc and timestamp >= end_utc)
+                        ):
+                            continue
+                    if stop := _WAVE_STOP.match(message):
+                        event = b"drain.pause" if stop[1] == b"paused" else stop[1]
+                        if event not in pending_stops:
+                            counts[event] += 1
+                    elif event_match := _WAVE_EVENT.match(message):
+                        event = event_match[1]
+                        counts[event] += 1
+                        pending_stops.add(event)
+                    if message.startswith((b"START ", b"STOP ")):
+                        pending_stops.clear()
+    except OSError:
+        return WaveBabysittingStats()
+    return WaveBabysittingStats(
+        pauses=counts[b"drain.pause"],
+        budget_stops=counts[b"budget_stop"],
+        circuit_breakers=counts[b"circuit_breaker_stop"],
+    )
 
 
 def _runs_and_metrics(
