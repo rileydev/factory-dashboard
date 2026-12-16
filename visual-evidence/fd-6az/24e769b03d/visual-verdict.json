@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "verdict": "PASS",
+  "deterministic_ok": true,
+  "vlm_verdict": "PASS",
+  "model": "gpt-6.2-astra",
+  "bead_id": "fd-6az",
+  "ts_utc": "2026-12-16T19:13:36Z",
+  "totals": {
+    "captures": 4,
+    "console_errors": 0,
+    "page_errors": 0,
+    "axe_blocking": 0,
+    "axe_warnings": 0
+  },
+  "captures": [
+    {
+      "index": 1,
+      "route": "/",
+      "viewport": "1440x900",
+      "label": "Desktop",
+      "file": "desktop.png",
+      "sha256": "33aef042ca145568f79b41b7012c98c2641338d974c2a3c3a18152c24aaf6f07",
+      "size_bytes": 277971,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    },
+    {
+      "index": 2,
+      "route": "/",
+      "viewport": "390x844",
+      "label": "Mobile",
+      "file": "mobile.png",
+      "sha256": "dc73bd4fd59ca9282edffefbb49353a411e96ef9fc228341ffb8e7c85b5229b8",
+      "size_bytes": 322749,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    },
+    {
+      "index": 3,
+      "route": "/fleet",
+      "viewport": "1440x900",
+      "label": "Fleet Desktop",
+      "file": "fleet-desktop.png",
+      "sha256": "669a452e86bcb1b5f743b866afcb03dfddf266a556e8937e292433e664fdc462",
+      "size_bytes": 95183,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    },
+    {
+      "index": 4,
+      "route": "/fleet",
+      "viewport": "390x844",
+      "label": "Fleet Mobile",
+      "file": "fleet-mobile.png",
+      "sha256": "b0f62f37156f297d7d0277ad2c20bbc6699037a9a8dee05d8d3b653153c67b63",
+      "size_bytes": 118159,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    }
+  ],
+  "defects": [],
+  "summary": "Both routes render cleanly on desktop and mobile, with tables and factory cards adapting to the narrow viewport without visible clipping or overlap. The grouped task statuses, disk usage bar, telemetry history markers, analytics tabs, cost chart, and CSV export link are visible on the single-factory dashboard.",
+  "summary_md": "### Visual Judge Verdict: **PASS**\n- **Deterministic:** `PASS` | **VLM (`gpt-6.2-astra`):** `PASS` | **Captures:** `4` (console: `0`, page: `0`, axe-blocking: `0`, axe-warnings: `0`)\n- **Summary:** Both routes render cleanly on desktop and mobile, with tables and factory cards adapting to the narrow viewport without visible clipping or overlap. The grouped task statuses, disk usage bar, telemetry history markers, analytics tabs, cost chart, and CSV export link are visible on the single-factory dashboard."
+}
