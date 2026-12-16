@@ -1,0 +1,654 @@
+"""Offline HTTP integration tests for the fleet dashboard."""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
+from dataclasses import replace
+from http import HTTPStatus
+from http.client import HTTPConnection, HTTPResponse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from queue import SimpleQueue
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+
+from factory_dashboard import __version__
+from factory_dashboard.fleet_proxy import FleetProxy
+from factory_dashboard.fleet_server import FleetApp, FleetDashboardServer, create_fleet_server
+from factory_dashboard.log_stream import SSE_KEEPALIVE
+from factory_dashboard.models import (
+    FLEET_SCHEMA_VERSION,
+    DashboardConfig,
+    FleetOverviewSnapshot,
+    FleetWorkspaceSummary,
+)
+from factory_dashboard.security import SECURITY_HEADERS
+
+_CODER_TOKEN = "coder-credential-sentinel"
+_FILE_TOKEN = "coder-file-credential-sentinel"
+_LITELLM_KEY = "litellm-credential-sentinel"
+_EXTERNAL = "coder.example.test"
+_PREFIX = "/@operator/fleet/apps/factory-dashboard"
+_LOG_STREAM = "/api/fleet/alpha/logs/stream"
+_EVENTS = "/api/fleet/events"
+_OVERVIEW = "/api/fleet/overview"
+
+
+class _Upstream(ThreadingHTTPServer):
+    def __init__(self) -> None:
+        self.calls: SimpleQueue[tuple[str, str | None, str | None]] = SimpleQueue()
+        self.release = threading.Event()
+        self.waiting = threading.Event()
+        self.disconnected = threading.Event()
+        super().__init__(("127.0.0.1", 0), _WorkspaceHandler)
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.server_port}"
+
+
+class _WorkspaceHandler(BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+    def do_GET(self) -> None:
+        assert isinstance(self.server, _Upstream)
+        upstream = self.server
+        parts = urlsplit(self.path)
+        if parts.path == "/api/v2/workspaces":
+            self._json({"workspaces": []})
+            return
+        session = self.headers.get("Coder-Session-Token")
+        credentials = f"{os.environ['CODER_API_TOKEN']} {session or ''} {_LITELLM_KEY}"
+        upstream.calls.put((self.path, session, self.headers.get("Last-Event-ID")))
+        if parts.path == "/offline/api/snapshot":
+            self._json({"detail": credentials}, status=503)
+        elif parts.path == "/alpha/api/snapshot":
+            self._json({"drain": {"state": "running"}, "workspace": {"repo_slug": credentials}})
+        elif parts.path == "/alpha/api/reviews/missing-1":
+            self._json({"detail": credentials}, status=404)
+        elif parts.path == "/alpha/api/logs/stream":
+            mode = parse_qs(parts.query).get("level", [""])[0]
+            if mode == "redirect":
+                self.send_response(302)
+                self.send_header("Location", f"{upstream.url}/unexpected?session={_CODER_TOKEN}")
+                self.end_headers()
+                self.wfile.write(credentials.encode())
+            elif mode == "missing":
+                self._json({"detail": credentials}, status=404)
+            elif mode == "error":
+                self._json({"detail": credentials}, status=500)
+            elif mode == "timeout":
+                upstream.waiting.set()
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Set-Cookie", _CODER_TOKEN)
+                self.end_headers()
+                self.wfile.write(f"id: 10\nevent: log\ndata: {credentials}\n\n".encode())
+                if mode != "quiet" and upstream.release.wait(timeout=5):
+                    with suppress(ConnectionError):
+                        if mode == "late-error":
+                            self.wfile.write(b"event: log\ndata: \xff\n\n")
+                        else:
+                            self.wfile.write(b"id: 11\nevent: log\ndata: second\n\n")
+            if mode in ("quiet", "timeout"):
+                self.connection.settimeout(5)
+                with suppress(OSError):
+                    if self.connection.recv(1) == b"":
+                        upstream.disconnected.set()
+        else:
+            self._json({"path": self.path, "echo": credentials})
+
+    def _json(self, data: object, *, status: int = 200) -> None:
+        body = json.dumps(data).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Set-Cookie", f"session={_CODER_TOKEN}")
+        self.send_header("Authorization", f"Bearer {_LITELLM_KEY}")
+        self.send_header("Coder-Session-Token", _CODER_TOKEN)
+        self.send_header("Connection", "X-Hop-Only")
+        self.send_header("X-Hop-Only", "upstream connection metadata")
+        self.send_header("X-Upstream", "workspace")
+        self.end_headers()
+        self.wfile.write(body)
+
+
+@contextmanager
+def _running[Server: ThreadingHTTPServer](server: Server) -> Iterator[Server]:
+    with server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            thread.join(timeout=2)
+            assert not thread.is_alive()
+
+
+@pytest.fixture
+def upstream(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Upstream]:
+    monkeypatch.setenv("CODER_API_TOKEN", _CODER_TOKEN)
+    monkeypatch.setenv("LITELLM_API_KEY", _LITELLM_KEY)
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    with _running(_Upstream()) as server:
+        try:
+            yield server
+        finally:
+            server.release.set()
+
+
+@pytest.fixture
+def config(upstream: _Upstream, tmp_path: Path) -> DashboardConfig:
+    targets = tmp_path / "targets.json"
+    targets.write_text(
+        json.dumps(
+            [
+                {"slug": "alpha", "api_base_url": f"{upstream.url}/alpha"},
+                {"slug": "offline", "api_base_url": f"{upstream.url}/offline"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    return DashboardConfig(
+        port=0,
+        fleet_mode=True,
+        coder_url=upstream.url,
+        fleet_targets_file=targets,
+        allowed_hosts=(_EXTERNAL,),
+        base_path="/configured",
+        supervisor_toml=tmp_path / "unused.toml",
+        sse_poll_interval_s=0.02,
+        max_sse_clients=1,
+    )
+
+
+@pytest.fixture
+def fleet(config: DashboardConfig) -> Iterator[FleetDashboardServer]:
+    with _running(create_fleet_server(config)) as server:
+        yield server
+
+
+@contextmanager
+def _response(
+    server: FleetDashboardServer,
+    path: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+) -> Iterator[HTTPResponse]:
+    connection = HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+    try:
+        connection.request(method, path, headers=headers or {})
+        with connection.getresponse() as response:
+            for name, value in SECURITY_HEADERS.items():
+                assert response.getheader(name) == value
+            assert response.getheader("Connection") == "close"
+            yield response
+    finally:
+        connection.close()
+
+
+def _request(
+    server: FleetDashboardServer,
+    path: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+) -> tuple[HTTPResponse, bytes]:
+    with _response(server, path, method=method, headers=headers) as response:
+        return response, response.read()
+
+
+def _raw(server: FleetDashboardServer, request: bytes) -> tuple[bytes, bytes]:
+    with socket.create_connection(("127.0.0.1", server.server_port), timeout=2) as connection:
+        connection.sendall(request)
+        with connection.makefile("rb") as stream:
+            headers, separator, body = stream.read().partition(b"\r\n\r\n")
+    assert separator
+    for name, value in SECURITY_HEADERS.items():
+        assert f"\r\n{name}: {value}".encode() in headers
+    return headers, body
+
+
+def _assert_no_credentials(body: bytes) -> None:
+    for token in (_CODER_TOKEN, _FILE_TOKEN, _LITELLM_KEY):
+        assert token.encode() not in body
+
+
+def _assert_problem(response: HTTPResponse, body: bytes, status: int, kind: str) -> None:
+    assert response.status == status
+    assert response.getheader("Content-Type") == "application/problem+json"
+    assert response.getheader("Content-Length") == str(len(body))
+    problem = json.loads(body)
+    assert problem["status"] == status
+    assert problem["type"] == kind
+    assert problem["title"] == HTTPStatus(status).phrase
+    assert problem["detail"]
+    _assert_no_credentials(body)
+
+
+def _assert_sse(response: HTTPResponse) -> None:
+    assert response.status == 200
+    assert response.getheader("Content-Type") == "text/event-stream"
+    assert response.getheader("Cache-Control") == "no-cache"
+    assert response.getheader("X-Accel-Buffering") == "no"
+    assert response.getheader("Content-Length") is None
+
+
+def _frame(response: HTTPResponse) -> bytes:
+    lines: list[bytes] = []
+    for line in response:
+        if line == b"\n":
+            return b"".join(lines) + line
+        lines.append(line)
+    pytest.fail("Connection closed before a complete SSE frame")
+
+
+def test_bundled_ui_health_and_base_path(fleet: FleetDashboardServer) -> None:
+    response, body = _request(fleet, "/", headers={"X-Forwarded-Prefix": _PREFIX})
+    assert response.status == 200
+    assert response.getheader("Content-Type") == "text/html; charset=utf-8"
+    assert b'window.__BASE_PATH__ = ""' in body
+    assert b"./static/fleet.js" in body
+
+    external = {"Host": _EXTERNAL, "X-Forwarded-Prefix": _PREFIX}
+    for path in ("/", f"{_PREFIX}/"):
+        response, body = _request(fleet, path, headers=external)
+        assert response.status == 200
+        assert f'window.__BASE_PATH__ = "{_PREFIX}"'.encode() in body
+        assert b"{{BASE_PATH}}" not in body
+    response, body = _request(fleet, f"{_PREFIX}/static/fleet.js", headers=external)
+    assert response.status == 200
+    assert "javascript" in response.getheader("Content-Type", "")
+    assert b"EventSource" in body
+
+    response, body = _request(fleet, f"{_PREFIX}?view=logs&ws=alpha", headers=external)
+    assert response.status == 307
+    assert response.getheader("Location") == f"{_PREFIX}/?view=logs&ws=alpha"
+    assert body == b""
+    response, body = _request(fleet, f"{_PREFIX}/api/health", headers=external)
+    assert response.status == 200
+    assert json.loads(body) == {
+        "ok": True,
+        "mode": "fleet",
+        "version": __version__,
+        "schema_version": FLEET_SCHEMA_VERSION,
+    }
+
+
+def test_static_fallback_and_only_flat_regular_files(
+    config: DashboardConfig, tmp_path: Path
+) -> None:
+    static = tmp_path / "static"
+    static.mkdir()
+    asset = static / "asset.unknown_extent"
+    asset.write_bytes(b"\x00\xff")
+    (static / "fleet.html").symlink_to(asset)
+    (static / "link").symlink_to(asset)
+    (static / "nested").mkdir()
+    os.mkfifo(static / "pipe")
+    app = FleetApp(config, static_dir=static)
+    with _running(create_fleet_server(config, app=app)) as server:
+        response, body = _request(server, "/", headers={"Host": _EXTERNAL})
+        assert response.status == 200
+        assert b'name="color-scheme" content="dark"' in body
+        assert b'href="/configured/api/fleet/overview"' in body
+        response, body = _request(server, f"/static/{asset.name}")
+        assert response.status == 200
+        assert response.getheader("Content-Type") == "application/octet-stream"
+        assert body == asset.read_bytes()
+        for name in ("", ".", "..", "nested", "link", "pipe", "%2e%2e%2fsecret", "asset%00"):
+            _assert_problem(*_request(server, f"/static/{name}"), 404, "not_found")
+
+
+def test_overview_and_events_have_mixed_targets_and_redact_secrets(
+    config: DashboardConfig, tmp_path: Path, upstream: _Upstream
+) -> None:
+    token_file = tmp_path / "token"
+    token_file.write_text(_FILE_TOKEN, encoding="utf-8")
+    token_file.chmod(0o600)
+    with _running(create_fleet_server(replace(config, coder_token_file=token_file))) as server:
+        response, body = _request(server, _OVERVIEW)
+        assert response.status == 200
+        assert response.getheader("Content-Type") == "application/json"
+        _assert_no_credentials(body)
+        data = json.loads(body)
+        assert data["schema_version"] == FLEET_SCHEMA_VERSION
+        assert data["discovery_source"] == "static"
+        assert data["aggregates"]["total_factories"] == 2
+        workspaces = {workspace["slug"]: workspace for workspace in data["workspaces"]}
+        assert workspaces["alpha"]["reachable"] is True
+        assert workspaces["offline"]["reachable"] is False
+        assert workspaces["offline"]["status"] == "unavailable"
+        assert {upstream.calls.get(timeout=1)[1] for _ in range(2)} == {_FILE_TOKEN}
+
+        with _response(server, _EVENTS) as stream:
+            _assert_sse(stream)
+            frame = _frame(stream)
+            _assert_no_credentials(frame)
+            event, payload, _ = frame.splitlines()
+            assert event == b"event: fleet"
+            assert json.loads(payload.removeprefix(b"data: ")) == data
+            assert _frame(stream) == SSE_KEEPALIVE
+            for path in (_EVENTS, _LOG_STREAM):
+                _assert_problem(*_request(server, path), 503, "sse_unavailable")
+            assert upstream.calls.empty()
+
+
+def test_overview_and_events_redact_rejected_environment_token(
+    fleet: FleetDashboardServer, upstream: _Upstream, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sentinel = "rejected-coder-credential-sentinel"
+    monkeypatch.setenv("CODER_API_TOKEN", f"{sentinel}\n")
+    assert fleet.app.discovery.get_token() == ""
+
+    response, body = _request(fleet, _OVERVIEW)
+    assert response.status == 200
+    assert sentinel.encode() not in body
+    data = json.loads(body)
+    assert data["discovery_source"] == "static"
+    assert any(workspace["reachable"] for workspace in data["workspaces"])
+    assert [upstream.calls.get(timeout=1)[1] for _ in range(2)] == [None, None]
+
+    with _response(fleet, _EVENTS) as stream:
+        _assert_sse(stream)
+        frame = _frame(stream)
+        assert sentinel.encode() not in frame
+        assert json.loads(frame.splitlines()[1].removeprefix(b"data: ")) == data
+
+
+def test_dedup_ignores_poll_timestamps_and_emits_changes(
+    fleet: FleetDashboardServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    space = FleetWorkspaceSummary(slug="alpha", generated_utc="first", checked_utc="first")
+    first = FleetOverviewSnapshot(generated_utc="first", workspaces=(space,))
+    later = replace(first, generated_utc="later", workspaces=(replace(space, checked_utc="later"),))
+    regenerated = replace(later, workspaces=(replace(later.workspaces[0], generated_utc="later"),))
+    changed = replace(
+        regenerated, workspaces=(replace(regenerated.workspaces[0], active_builders=2),)
+    )
+    snapshots = iter((first, later, regenerated, changed))
+    monkeypatch.setattr(fleet.app.aggregator, "get_overview", lambda: next(snapshots, changed))
+    with _response(fleet, _EVENTS) as stream:
+        assert b'"active_builders":0' in _frame(stream)
+        assert _frame(stream) == SSE_KEEPALIVE
+        assert _frame(stream) == SSE_KEEPALIVE
+        assert b'"active_builders":2' in _frame(stream)
+
+
+@pytest.mark.parametrize(
+    ("path", "upstream_path"),
+    [
+        ("snapshot?ignored=1", "/alpha/api/snapshot"),
+        ("reviews", "/alpha/api/reviews"),
+        ("reviews/fd-4k9", "/alpha/api/reviews/fd-4k9"),
+        ("logs?lines=2&discard=1&level=INFO", "/alpha/api/logs?lines=2&level=INFO"),
+    ],
+)
+def test_buffered_proxy(
+    fleet: FleetDashboardServer, upstream: _Upstream, path: str, upstream_path: str
+) -> None:
+    response, body = _request(
+        fleet, f"/api/fleet/alpha/{path}", headers={"Coder-Session-Token": "client-side-value"}
+    )
+    assert response.status == 200
+    assert response.getheader("Content-Type") == "application/json"
+    assert response.getheader("Content-Length") == str(len(body))
+    assert response.getheader("X-Upstream") == "workspace"
+    for name in ("Set-Cookie", "Authorization", "Coder-Session-Token", "X-Hop-Only"):
+        assert response.getheader(name) is None
+    _assert_no_credentials(str(response.getheaders()).encode() + body)
+    assert upstream.calls.get(timeout=1) == (upstream_path, _CODER_TOKEN, None)
+
+
+def test_head_and_options(fleet: FleetDashboardServer, upstream: _Upstream) -> None:
+    path = "/api/fleet/alpha/reviews"
+    _, get_body = _request(fleet, path)
+    headers, body = _raw(fleet, f"HEAD {path} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode())
+    assert headers.startswith(b"HTTP/1.1 200 OK\r\n")
+    assert f"\r\nContent-Length: {len(get_body)}".encode() in headers
+    assert body == b""
+
+    headers, body = _raw(fleet, f"HEAD {_LOG_STREAM} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode())
+    assert headers.startswith(b"HTTP/1.1 200 OK\r\n")
+    assert b"\r\nContent-Type: text/event-stream" in headers
+    assert body == b""
+    assert [upstream.calls.get(timeout=1)[0] for _ in range(3)] == [
+        "/alpha/api/reviews",
+        "/alpha/api/reviews",
+        "/alpha/api/logs/stream",
+    ]
+    response, body = _request(fleet, path, method="OPTIONS")
+    assert response.status == 204
+    assert response.getheader("Allow") == "GET, HEAD, OPTIONS"
+    assert body == b""
+    assert upstream.calls.empty()
+
+
+def test_proxy_stream_is_unbuffered_and_shares_slots(
+    fleet: FleetDashboardServer, upstream: _Upstream
+) -> None:
+    with _response(
+        fleet, f"{_LOG_STREAM}?lines=1&cursor=9", headers={"Last-Event-ID": "9"}
+    ) as stream:
+        _assert_sse(stream)
+        assert stream.getheader("Set-Cookie") is None
+        first = _frame(stream)
+        assert first.startswith(b"id: 10\nevent: log\n")
+        _assert_no_credentials(first)
+        assert upstream.calls.get(timeout=1) == (
+            "/alpha/api/logs/stream?lines=1",
+            _CODER_TOKEN,
+            "9",
+        )
+        _assert_problem(*_request(fleet, _EVENTS), 503, "sse_unavailable")
+        upstream.release.set()
+        assert _frame(stream) == b"id: 11\nevent: log\ndata: second\n\n"
+        assert stream.read() == b""
+    with _response(fleet, _EVENTS) as stream:
+        _assert_sse(stream)
+
+
+@pytest.mark.parametrize(
+    ("mode", "status", "kind"),
+    [
+        ("redirect", 502, "upstream_redirect_refused"),
+        ("missing", 404, "upstream_not_found"),
+        ("error", 502, "upstream_error"),
+    ],
+)
+def test_stream_upstream_error_has_problem_status_before_body(
+    fleet: FleetDashboardServer, upstream: _Upstream, mode: str, status: int, kind: str
+) -> None:
+    path = f"{_LOG_STREAM}?level={mode}"
+    headers, body = _raw(fleet, f"GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode())
+    assert headers.startswith(f"HTTP/1.1 {status} {HTTPStatus(status).phrase}\r\n".encode())
+    assert b"\r\nContent-Type: application/problem+json" in headers
+    assert b"\r\nLocation:" not in headers
+    assert json.loads(body)["type"] == kind
+    _assert_no_credentials(headers + body)
+    assert upstream.calls.get(timeout=1)[0] == f"/alpha/api/logs/stream?level={mode}"
+    assert upstream.calls.empty()
+    with _response(fleet, _EVENTS) as stream:
+        _assert_sse(stream)
+
+
+def test_stream_preflight_timeout_returns_504(config: DashboardConfig, upstream: _Upstream) -> None:
+    app = FleetApp(config)
+    app.proxy = FleetProxy(lambda slug: app.discovery.get_target_map().get(slug), sse_timeout_s=0.1)
+    with _running(create_fleet_server(config, app=app)) as server:
+        _assert_problem(*_request(server, f"{_LOG_STREAM}?level=timeout"), 504, "upstream_timeout")
+        assert upstream.waiting.is_set()
+
+
+def test_proxy_error_after_first_frame_ends_response(
+    fleet: FleetDashboardServer, upstream: _Upstream
+) -> None:
+    with _response(fleet, f"{_LOG_STREAM}?level=late-error") as stream:
+        assert _frame(stream).startswith(b"id: 10\n")
+        upstream.release.set()
+        assert stream.read() == b""
+    with _response(fleet, _EVENTS) as stream:
+        _assert_sse(stream)
+
+
+@pytest.mark.parametrize(
+    ("path", "first_frame"),
+    [(_EVENTS, b"event: fleet\n"), (f"{_LOG_STREAM}?level=quiet", b"id: 10\n")],
+)
+def test_disconnect_releases_sse_slot(
+    fleet: FleetDashboardServer,
+    upstream: _Upstream,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    first_frame: bytes,
+) -> None:
+    released = threading.Event()
+    unregister = fleet.app._unregister_stream
+
+    def record_release(connection: socket.socket) -> None:
+        unregister(connection)
+        released.set()
+
+    monkeypatch.setattr(fleet.app, "_unregister_stream", record_release)
+    with _response(fleet, path) as stream:
+        assert _frame(stream).startswith(first_frame)
+    assert released.wait(timeout=2)
+    with _response(fleet, _EVENTS) as stream:
+        _assert_sse(stream)
+        assert not upstream.release.is_set()
+    if path != _EVENTS:
+        assert upstream.disconnected.wait(timeout=2)
+
+
+def test_shutdown_closes_downstream_during_upstream_read(
+    fleet: FleetDashboardServer, upstream: _Upstream
+) -> None:
+    with _response(fleet, _LOG_STREAM) as stream:
+        assert _frame(stream).startswith(b"id: 10\n")
+        fleet.shutdown()
+        assert fleet.app.shutdown_event.is_set()
+        assert stream.read() == b""
+        assert not upstream.release.is_set()
+
+
+@pytest.mark.parametrize("shutdown", [False, True], ids=["disconnect", "shutdown"])
+def test_preflight_cancellation_closes_upstream_and_releases_slot(
+    fleet: FleetDashboardServer,
+    upstream: _Upstream,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    shutdown: bool,
+) -> None:
+    released = threading.Event()
+    unregister = fleet.app._unregister_stream
+
+    def record_release(connection: socket.socket) -> None:
+        unregister(connection)
+        released.set()
+
+    monkeypatch.setattr(fleet.app, "_unregister_stream", record_release)
+    with socket.create_connection(("127.0.0.1", fleet.server_port), timeout=2) as connection:
+        connection.sendall(
+            f"GET {_LOG_STREAM}?level=timeout HTTP/1.1\r\nHost: localhost\r\n\r\n".encode()
+        )
+        assert upstream.waiting.wait(timeout=2)
+        if shutdown:
+            fleet.shutdown()
+            assert connection.recv(1) == b""
+
+    assert released.wait(timeout=2)
+    assert upstream.disconnected.wait(timeout=2)
+    if not shutdown:
+        with _response(fleet, _EVENTS) as stream:
+            _assert_sse(stream)
+
+
+def test_fixed_routes_win_over_valid_workspace_slugs(
+    fleet: FleetDashboardServer, upstream: _Upstream, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = fleet.app.discovery.get_target_map()["alpha"]
+    monkeypatch.setattr(
+        fleet.app.discovery,
+        "get_target_map",
+        lambda: {slug: replace(target, slug=slug) for slug in ("overview", "events")},
+    )
+    for slug in ("overview", "events"):
+        response, body = _request(fleet, f"/api/fleet/{slug}/reviews")
+        assert response.status == 200
+        assert json.loads(body)["path"] == "/alpha/api/reviews"
+    response, body = _request(fleet, _OVERVIEW)
+    assert response.status == 200
+    assert json.loads(body)["schema_version"] == FLEET_SCHEMA_VERSION
+    with _response(fleet, _EVENTS) as stream:
+        _assert_sse(stream)
+        assert _frame(stream).startswith(b"event: fleet\n")
+    assert upstream.calls.qsize() == 4
+
+
+@pytest.mark.parametrize(
+    ("path", "status", "kind"),
+    [
+        ("/api/fleet/Invalid/snapshot", 400, "invalid_workspace_slug"),
+        ("/api/fleet/alpha%2fother/snapshot", 400, "invalid_workspace_slug"),
+        ("/api/fleet/alpha/reviews/!", 400, "invalid_bead_id"),
+        ("/api/fleet/unknown/snapshot", 404, "workspace_not_found"),
+        ("/api/fleet/alpha", 404, "not_found"),
+        ("/api/fleet/alpha/telemetry", 404, "not_found"),
+        ("/api/snapshot", 404, "not_found"),
+    ],
+)
+def test_route_problems(fleet: FleetDashboardServer, path: str, status: int, kind: str) -> None:
+    _assert_problem(*_request(fleet, path), status, kind)
+
+
+def test_proxy_upstream_404_passes_through_scrubbed_json(fleet: FleetDashboardServer) -> None:
+    response, body = _request(fleet, "/api/fleet/alpha/reviews/missing-1")
+    assert response.status == 404
+    assert response.getheader("Content-Type") == "application/json"
+    assert "detail" in json.loads(body)
+    _assert_no_credentials(body)
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE", "TRACE", "CONNECT", "OTHER"])
+def test_methods_rejected_without_100_continue(fleet: FleetDashboardServer, method: str) -> None:
+    request = f"{method} /api/health HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\n\r\n"
+    headers, body = _raw(fleet, request.encode())
+    assert headers.startswith(b"HTTP/1.1 405 Method Not Allowed\r\n")
+    assert b"\r\nAllow: GET, HEAD, OPTIONS" in headers
+    assert b"\r\nContent-Type: application/problem+json" in headers
+    assert json.loads(body)["type"] == "method_not_allowed"
+
+
+def test_reject_disallowed_duplicate_and_malformed_host(fleet: FleetDashboardServer) -> None:
+    _assert_problem(
+        *_request(fleet, "/api/health", headers={"Host": _CODER_TOKEN}), 421, "host_not_allowed"
+    )
+    _assert_problem(*_request(fleet, "/api/health", headers={"Host": ""}), 421, "host_not_allowed")
+    for extra, kind in (
+        (b"Host: localhost\r\n", "duplicate_host"),
+        (b"bad-line\r\n", "invalid_headers"),
+    ):
+        headers, body = _raw(
+            fleet, b"GET /api/health HTTP/1.1\r\nHost: localhost\r\n" + extra + b"\r\n"
+        )
+        assert headers.startswith(b"HTTP/1.1 400 Bad Request\r\n")
+        assert json.loads(body)["type"] == kind
+
+
+def test_parser_error_has_security_headers_and_does_not_echo_request(
+    fleet: FleetDashboardServer,
+) -> None:
+    headers, body = _raw(fleet, f"GET /api/health {_CODER_TOKEN}\r\n\r\n".encode())
+    assert headers.startswith(b"HTTP/1.1 400 Bad Request\r\n")
+    assert json.loads(body)["type"] == "invalid_request"
+    _assert_no_credentials(headers + body)
