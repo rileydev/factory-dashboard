@@ -308,6 +308,25 @@ class BudgetSnapshot(_Serializable):
 
 
 @dataclass(frozen=True)
+class DiskMountMetrics(_Serializable):
+    mount: str
+    used_gb: float | None = None
+    free_gb: float | None = None
+    total_gb: float | None = None
+    used_pct: float | None = None
+    low_disk: bool = False
+
+
+@dataclass(frozen=True)
+class TelemetrySample(_Serializable):
+    ts_utc: str
+    cpu_pct: float | None = None
+    mem_pct: float | None = None
+    swap_pct: float | None = None
+    disk_used_pct: float | None = None
+
+
+@dataclass(frozen=True)
 class SystemTelemetry(_Serializable):
     available: bool = False
     cpu_quota_cores: float | None = None
@@ -322,6 +341,105 @@ class SystemTelemetry(_Serializable):
     swap_used_mb: float | None = None
     swap_pct: float | None = None
     checked_utc: str = ""
+    error: str = ""
+    disks: tuple[DiskMountMetrics, ...] = ()
+    disk_pressure: bool = False
+    history: tuple[TelemetrySample, ...] = ()
+
+
+@dataclass(frozen=True)
+class HostTelemetrySnapshot(_Serializable):
+    available: bool = False
+    hostname: str = ""
+    cpu_pct: float | None = None
+    mem_used_mb: float | None = None
+    mem_limit_mb: float | None = None
+    mem_pct: float | None = None
+    swap_pct: float | None = None
+    disks: tuple[DiskMountMetrics, ...] = ()
+    disk_pressure: bool = False
+    history: tuple[TelemetrySample, ...] = ()
+    checked_utc: str = ""
+    error: str = ""
+
+
+# --- Analytics (v0.3) ---
+@dataclass(frozen=True)
+class TaskAttemptSummary(_Serializable):
+    ts_utc: str
+    outcome: str
+    status: str
+    lane: str
+    wall_s: float
+    raw_cost_usd: float
+    attributed_cost_usd: float
+    is_resume: bool = False
+    pr_url: str = ""
+    merge_sha: str = ""
+    failure_reason: str = ""
+
+
+@dataclass(frozen=True)
+class TaskCostRollup(_Serializable):
+    bead_id: str
+    title: str
+    live_status: str
+    epic_id: str = ""
+    epic_title: str = ""
+    lane: str = ""
+    attempts: int = 0
+    merged: bool = False
+    first_try_merged: bool = False
+    total_wall_s: float = 0.0
+    raw_cost_usd: float = 0.0
+    attributed_cost_usd: float = 0.0
+    pr_url: str = ""
+    merge_sha: str = ""
+    first_ts_utc: str = ""
+    last_ts_utc: str = ""
+    runs: tuple[TaskAttemptSummary, ...] = ()
+    project_slug: str = ""
+
+
+@dataclass(frozen=True)
+class EpicCostRollup(_Serializable):
+    epic_id: str
+    title: str
+    status: str = ""
+    total_tasks: int = 0
+    merged_tasks: int = 0
+    total_attempts: int = 0
+    total_wall_s: float = 0.0
+    raw_cost_usd: float = 0.0
+    attributed_cost_usd: float = 0.0
+    cost_per_merged_task_usd: float | None = None
+    project_slug: str = ""
+
+
+@dataclass(frozen=True)
+class TimeBucketMetrics(_Serializable):
+    bucket: str
+    runs: int = 0
+    merged_runs: int = 0
+    wall_s: float = 0.0
+    raw_cost_usd: float = 0.0
+    attributed_cost_usd: float = 0.0
+
+
+@dataclass(frozen=True)
+class AnalyticsSnapshot(_Serializable):
+    available: bool = False
+    attribution_mode: str = "empty"
+    total_raw_cost_usd: float = 0.0
+    total_attributed_cost_usd: float = 0.0
+    unattributed_spend_usd: float | None = None
+    total_wall_s: float = 0.0
+    tasks: tuple[TaskCostRollup, ...] = ()
+    epics: tuple[EpicCostRollup, ...] = ()
+    hourly: tuple[TimeBucketMetrics, ...] = ()
+    daily: tuple[TimeBucketMetrics, ...] = ()
+    monthly: tuple[TimeBucketMetrics, ...] = ()
+    generated_utc: str = ""
     error: str = ""
 
 
@@ -365,6 +483,11 @@ class FleetSnapshot(_Serializable):
     beads: BeadsBacklog = field(default_factory=BeadsBacklog)
     budget: BudgetSnapshot = field(default_factory=BudgetSnapshot)
     telemetry: SystemTelemetry = field(default_factory=SystemTelemetry)
+    analytics: AnalyticsSnapshot | None = None
+
+
+# ``DashboardSnapshot`` is the public name for the snapshot.v1 payload.
+DashboardSnapshot = FleetSnapshot
 
 
 # --- Phase 2: Always-On Fleet Mode DTOs ---
@@ -396,6 +519,26 @@ class FleetBlockerAlert(_Serializable):
     mergify_state: str = "none"
     ci_state: str = "none"
     updated_at: str = ""
+
+
+@dataclass(frozen=True)
+class FleetWorkerPreview(_Serializable):
+    slot: str
+    bead_id: str
+    lane: str = ""
+    state: str = ""
+    elapsed_s: float | None = None
+
+
+@dataclass(frozen=True)
+class FleetPRPreview(_Serializable):
+    number: int
+    title: str
+    bead_id: str = ""
+    is_draft: bool = False
+    ci_status: str = ""
+    has_blocker: bool = False
+    url: str = ""
 
 
 @dataclass(frozen=True)
@@ -440,6 +583,40 @@ class FleetWorkspaceSummary(_Serializable):
     generated_utc: str = ""
     checked_utc: str = ""
     error: str = ""  # MUST NEVER contain CODER_API_TOKEN or LITELLM_API_KEY
+    disk_used_pct: float | None = None
+    disk_free_gb: float | None = None
+    disk_pressure: bool = False
+    active_worker_details: tuple[FleetWorkerPreview, ...] = ()
+    open_pr_details: tuple[FleetPRPreview, ...] = ()
+    total_attributed_cost_usd: float | None = None
+    total_wall_s: float = 0.0
+    tasks_merged: int = 0
+    cost_per_merged_task_usd: float | None = None
+
+
+@dataclass(frozen=True)
+class ProjectCostRollup(_Serializable):
+    slug: str
+    repo_slug: str = ""
+    total_tasks: int = 0
+    merged_tasks: int = 0
+    total_wall_s: float = 0.0
+    raw_cost_usd: float = 0.0
+    attributed_cost_usd: float = 0.0
+    litellm_spend_usd: float | None = None
+    cost_per_merged_task_usd: float | None = None
+
+
+@dataclass(frozen=True)
+class FleetAnalyticsSnapshot(_Serializable):
+    schema_version: str = "factory-dashboard.fleet-analytics.v1"
+    generated_utc: str = ""
+    projects: tuple[ProjectCostRollup, ...] = ()
+    tasks: tuple[TaskCostRollup, ...] = ()
+    epics: tuple[EpicCostRollup, ...] = ()
+    hourly: tuple[TimeBucketMetrics, ...] = ()
+    daily: tuple[TimeBucketMetrics, ...] = ()
+    monthly: tuple[TimeBucketMetrics, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -472,3 +649,5 @@ class FleetOverviewSnapshot(_Serializable):
     aggregates: FleetAggregateMetrics = field(default_factory=FleetAggregateMetrics)
     alerts: tuple[FleetBlockerAlert, ...] = ()
     workspaces: tuple[FleetWorkspaceSummary, ...] = ()
+    host: HostTelemetrySnapshot | None = None
+    analytics: FleetAnalyticsSnapshot | None = None

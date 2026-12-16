@@ -422,3 +422,71 @@ def test_fleet_overview_dtos_round_trip_and_immutability() -> None:
     ):
         with pytest.raises(dataclasses.FrozenInstanceError):
             setattr(instance, attr, "mutated")
+
+
+def test_v03_dtos_defaults_and_backcompat() -> None:
+    from factory_dashboard import models as m
+
+    assert m.DashboardSnapshot is m.FleetSnapshot
+    snap = m.DashboardSnapshot()
+    assert snap.analytics is None
+    assert snap.schema_version == SNAPSHOT_SCHEMA_VERSION
+    assert snap.telemetry.disks == ()
+    assert snap.telemetry.disk_pressure is False
+    assert snap.telemetry.history == ()
+
+    fleet = FleetOverviewSnapshot()
+    assert fleet.schema_version == FLEET_SCHEMA_VERSION
+    assert fleet.host is None and fleet.analytics is None
+
+    ws = FleetWorkspaceSummary(slug="a")
+    assert ws.disk_used_pct is None and ws.disk_pressure is False
+    assert ws.active_worker_details == () and ws.open_pr_details == ()
+    assert ws.total_wall_s == 0.0 and ws.tasks_merged == 0
+
+    assert m.AnalyticsSnapshot().attribution_mode == "empty"
+    assert m.FleetAnalyticsSnapshot().schema_version == "factory-dashboard.fleet-analytics.v1"
+    assert m.HostTelemetrySnapshot().available is False
+
+
+def test_v03_dtos_serialize_and_freeze() -> None:
+    from factory_dashboard import models as m
+
+    disk = m.DiskMountMetrics(mount="/", used_gb=1.0, low_disk=True)
+    sample = m.TelemetrySample(ts_utc="2026-12-16T00:00:00Z", cpu_pct=1.5)
+    attempt = m.TaskAttemptSummary("t", "merged", "merged", "gc", 1.0, 0.5, 0.4)
+    task = m.TaskCostRollup("b1", "T", "closed", runs=(attempt,))
+    epic = m.EpicCostRollup("e1", "E")
+    bucket = m.TimeBucketMetrics(bucket="2026-12-16")
+    analytics = m.AnalyticsSnapshot(available=True, tasks=(task,), epics=(epic,), daily=(bucket,))
+    host = m.HostTelemetrySnapshot(disks=(disk,), history=(sample,))
+    proj = m.ProjectCostRollup(slug="p")
+    fa = m.FleetAnalyticsSnapshot(projects=(proj,), tasks=(task,))
+    worker = m.FleetWorkerPreview(slot="w1", bead_id="b1")
+    pr = m.FleetPRPreview(number=1, title="x")
+    ws = FleetWorkspaceSummary(slug="a", active_worker_details=(worker,), open_pr_details=(pr,))
+    overview = FleetOverviewSnapshot(workspaces=(ws,), host=host, analytics=fa)
+    snap = m.DashboardSnapshot(
+        analytics=analytics,
+        telemetry=m.SystemTelemetry(disks=(disk,), history=(sample,)),
+    )
+
+    decoded = json.loads(json.dumps(snap.to_dict()))
+    assert decoded["analytics"]["tasks"][0]["runs"][0]["outcome"] == "merged"
+    assert decoded["telemetry"]["disks"][0]["low_disk"] is True
+    decoded = json.loads(json.dumps(overview.to_dict()))
+    assert decoded["host"]["history"][0]["cpu_pct"] == 1.5
+    assert decoded["analytics"]["projects"][0]["slug"] == "p"
+    assert decoded["workspaces"][0]["open_pr_details"][0]["number"] == 1
+    assert decoded["workspaces"][0]["active_worker_details"][0]["slot"] == "w1"
+
+    attr_name = "error"
+    for inst in (disk, sample, attempt, task, epic, bucket, analytics, host, proj, fa, worker, pr):
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(inst, attr_name, "x")
+
+
+def test_v03_old_payload_constructs() -> None:
+    # v0.2 payload keys only: new fields must not be required.
+    old = FleetWorkspaceSummary(slug="s", spend_usd=1.0, memory_pressure=True)
+    assert old.to_dict()["cost_per_merged_task_usd"] is None
