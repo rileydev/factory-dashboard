@@ -938,6 +938,37 @@ def test_snapshot_and_events_scrub_recent_runs_and_sum_redacted_lane_counts(
         assert drain["metrics"]["by_lane"] == {"[REDACTED]": 4, "quick": 1}
 
 
+def test_snapshot_and_events_scrub_review_index_keys_and_merge_collisions(
+    httpd: FactoryDashboardServer, config: DashboardConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    configured_secret = "test-coder-credential"
+    monkeypatch.setenv("CODER_API_TOKEN", configured_secret)
+    for round_num, bead_id in enumerate((_SYNTH_SECRET, configured_secret, "fd-07"), start=1):
+        review_dir = config.state_dir / "reviews" / bead_id
+        review_dir.mkdir(parents=True)
+        (review_dir / f"round-{round_num}-chair.md").write_text(
+            "# Review\n- Verdict: APPROVE\n\nReady for merge.\n", encoding="utf-8"
+        )
+
+    response, body = _request(httpd, "/api/snapshot")
+    assert response.status == 200
+    with _open_response(httpd, "/api/events") as stream:
+        _assert_sse(stream)
+        _, event = _event(stream, "snapshot")
+    for payload in (json.loads(body), event):
+        serialized = json.dumps(payload)
+        assert _SYNTH_SECRET not in serialized and configured_secret not in serialized
+        prs = payload["prs"]
+        assert isinstance(prs, dict)
+        assert {
+            bead_id: sorted((review["round_num"], review["bead_id"]) for review in reviews)
+            for bead_id, reviews in prs["review_index"].items()
+        } == {
+            "[REDACTED]": [(1, "[REDACTED]"), (2, "[REDACTED]")],
+            "fd-07": [(3, "fd-07")],
+        }
+
+
 @pytest.mark.parametrize(
     ("task_count", "failure_reason"),
     [(100, "x" * 4096), (100, "é" * 2048), (101, "")],

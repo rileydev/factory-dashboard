@@ -285,6 +285,12 @@ class DashboardApp:
             by_lane[scrub_text(lane)] += count
         metrics["by_lane"] = dict(by_lane)
 
+        prs = payload["prs"]
+        review_index: dict[str, list[dict[str, Any]]] = {}
+        for bead_id, reviews in prs["review_index"].items():
+            review_index.setdefault(scrub_text(bead_id), []).extend(reviews)
+        prs["review_index"] = review_index
+
         analytics = self._get_analytics_preview(snapshot.analytics)
         if analytics is not None:
             payload["analytics"] = analytics.summary
