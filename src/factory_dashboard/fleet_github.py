@@ -14,6 +14,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from email.message import Message
 from http.client import HTTPException
+from itertools import islice
 from pathlib import Path
 from threading import Event, Lock
 from typing import Any
@@ -33,6 +34,9 @@ _PENDING_CHECKS_PER_POLL = 20
 _HISTORICAL_CHECK_INTERVAL = timedelta(days=1)
 _PAGE_SIZE = 100
 _ACTION_RUN_PAGE_LIMIT = 10  # GitHub caps filtered workflow-run lists at 1,000.
+_RELEASE_DEPLOYMENT_PAGE_LIMIT = 3
+_PR_COMMIT_PAGE_LIMIT = 3  # GitHub returns at most 250 PR commits.
+_PR_FILE_PAGE_LIMIT = 30  # GitHub returns at most 3,000 PR files.
 _MAX_TOKEN_BYTES = 4096
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 _REPO_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]*/[a-zA-Z0-9._-]+")
@@ -134,6 +138,7 @@ class GitHubPullRequest:
     comments: tuple[GitHubComment, ...]
     commits: tuple[GitHubCommit, ...]
     files: tuple[GitHubRecord, ...]
+    incomplete_sections: tuple[str, ...] = ()
 
     @property
     def human_comments(self) -> tuple[GitHubComment, ...]:
@@ -263,6 +268,8 @@ class FleetGitHubCollector:
         self._open = opener or build_opener(ProxyHandler({}), _NoRedirectHandler()).open
         self._clock = clock
         self._pages: dict[str, _Page] = {}
+        self._requested_pages: set[str] = set()
+        self._reused_paths: set[str] = set()
         self._checks: dict[str, dict[str, _CheckObservation]] = {}
         self._snapshots: dict[str, GitHubRepoSnapshot] = {}
         self._collection_lock = Lock()
@@ -361,6 +368,7 @@ class FleetGitHubCollector:
                     if link := headers.get("Link"):
                         cached = replace(cached, has_next=self._has_next(link, path, page))
                         self._pages[url] = cached
+                    self._requested_pages.add(url)
                     return cached
                 if status == 403 and not self.rate_limit.retry_at:
                     # Secondary limits may omit Retry-After and report primary budget.
@@ -388,8 +396,26 @@ class FleetGitHubCollector:
             error = "Invalid GitHub API response"
         else:
             self._pages[url] = result
+            self._requested_pages.add(url)
             return result
         raise GitHubCollectionError(error)
+
+    def _list_pages(
+        self, path: str, params: dict[str, str], *, wrapper: str = ""
+    ) -> Iterator[tuple[list[GitHubRecord], bool]]:
+        page = 1
+        while True:
+            result = self._get_page(path, page, params)
+            data = _record(result.data).get(wrapper) if wrapper else result.data
+            if not isinstance(data, list) or any(not isinstance(item, dict) for item in data):
+                raise GitHubCollectionError("Invalid GitHub collection response")
+            # A page that was exactly full can get a successor while its body
+            # (and possibly its ETag) stays unchanged.
+            more = result.has_next or len(data) >= _PAGE_SIZE
+            yield data, more
+            if not more:
+                return
+            page += 1
 
     def _iter_list(
         self,
@@ -399,21 +425,30 @@ class FleetGitHubCollector:
         wrapper: str = "",
         page_limit: int | None = None,
     ) -> Iterator[GitHubRecord]:
-        page = 1
-        while True:
-            result = self._get_page(path, page, params)
-            data = _record(result.data).get(wrapper) if wrapper else result.data
-            if not isinstance(data, list) or any(not isinstance(item, dict) for item in data):
-                raise GitHubCollectionError("Invalid GitHub collection response")
+        for data, _ in islice(self._list_pages(path, params, wrapper=wrapper), page_limit):
             yield from data
-            # A page that was exactly full can get a successor while its body
-            # (and possibly its ETag) stays unchanged.
-            if page == page_limit or (not result.has_next and len(data) < _PAGE_SIZE):
-                return
-            page += 1
 
-    def _list(self, path: str, *, wrapper: str = "", **params: str) -> tuple[GitHubRecord, ...]:
-        return tuple(self._iter_list(path, params, wrapper=wrapper))
+    def _list(
+        self, path: str, *, wrapper: str = "", page_limit: int | None = None, **params: str
+    ) -> tuple[GitHubRecord, ...]:
+        return tuple(self._iter_list(path, params, wrapper=wrapper, page_limit=page_limit))
+
+    def _recent_history(
+        self, path: str, cutoff: datetime, *, timestamp_field: str
+    ) -> tuple[tuple[GitHubRecord, ...], bool]:
+        records: list[GitHubRecord] = []
+        more = False
+        # A release may be published long after it was created. Check each
+        # record's timestamp and bound requests independently of date order.
+        for page, has_next in islice(self._list_pages(path, {}), _RELEASE_DEPLOYMENT_PAGE_LIMIT):
+            more = has_next
+            for item in page:
+                timestamp = _parse_ts(
+                    _text(item.get(timestamp_field)) or _text(item.get("created_at"))
+                )
+                if timestamp is None or timestamp >= cutoff:
+                    records.append(item)
+        return tuple(records), more
 
     def _recent_closed_prs(self, root: str, cutoff: datetime) -> Iterator[GitHubRecord]:
         params = {"state": "closed", "sort": "updated", "direction": "desc"}
@@ -432,15 +467,34 @@ class FleetGitHubCollector:
         if not number:
             raise GitHubCollectionError("Invalid GitHub pull request number")
         updated_at = _text(summary.get("updated_at"))
+        path = f"{root}/pulls/{number}"
+        issue = f"{root}/issues/{number}"
         old = previous.get(number)
         if old is not None and updated_at and updated_at == old.updated_at:
+            self._reused_paths.update(
+                (path, f"{issue}/timeline", f"{issue}/comments", f"{path}/commits", f"{path}/files")
+            )
             return old
-        path = f"{root}/pulls/{number}"
         detail = self._get_page(path, 1, {}).data
         if not isinstance(detail, dict) or detail.get("number") != number:
             raise GitHubCollectionError("Invalid GitHub pull request detail")
         head = _record(detail.get("head"))
-        issue = f"{root}/issues/{number}"
+        timeline = self._list(f"{issue}/timeline")
+        comments = tuple(map(_comment, self._list(f"{issue}/comments")))
+        commits = tuple(
+            map(_commit, self._list(f"{path}/commits", page_limit=_PR_COMMIT_PAGE_LIMIT))
+        )
+        files = self._list(f"{path}/files", page_limit=_PR_FILE_PAGE_LIMIT)
+        commit_count = _int(detail.get("commits"))
+        changed_files = _int(detail.get("changed_files"))
+        incomplete = tuple(
+            section
+            for section, count, collected in (
+                ("commits", commit_count, len(commits)),
+                ("files", changed_files, len(files)),
+            )
+            if count is not None and collected < count
+        )
         return GitHubPullRequest(
             number=number,
             created_at=_text(detail.get("created_at")),
@@ -454,12 +508,13 @@ class FleetGitHubCollector:
             merged_by=_text(_record(detail.get("merged_by")).get("login")) or None,
             additions=_int(detail.get("additions")),
             deletions=_int(detail.get("deletions")),
-            changed_files=_int(detail.get("changed_files")),
+            changed_files=changed_files,
             data=detail,
-            timeline=self._list(f"{issue}/timeline"),
-            comments=tuple(map(_comment, self._list(f"{issue}/comments"))),
-            commits=tuple(map(_commit, self._list(f"{path}/commits"))),
-            files=self._list(f"{path}/files"),
+            timeline=timeline,
+            comments=comments,
+            commits=commits,
+            files=files,
+            incomplete_sections=incomplete,
         )
 
     def _action_run(
@@ -468,6 +523,7 @@ class FleetGitHubCollector:
         run_id = _int(run.get("id"))
         if not run_id:
             raise GitHubCollectionError("Invalid GitHub Actions run ID")
+        path = f"{root}/actions/runs/{run_id}/jobs"
         old = previous.get(run_id)
         if (
             old is not None
@@ -478,10 +534,9 @@ class FleetGitHubCollector:
                 for field in ("updated_at", "run_attempt", "status")
             )
         ):
+            self._reused_paths.add(path)
             return GitHubActionRun(run, old.jobs)
-        return GitHubActionRun(
-            run, self._list(f"{root}/actions/runs/{run_id}/jobs", wrapper="jobs", filter="all")
-        )
+        return GitHubActionRun(run, self._list(path, wrapper="jobs", filter="all"))
 
     def _check_refs(self, snapshot: GitHubRepoSnapshot) -> dict[str, datetime]:
         evidence = []
@@ -530,6 +585,7 @@ class FleetGitHubCollector:
         # surface without a burst of requests when the cache ages.
         if historical:
             due.append(min(historical, key=lambda sha: checks[sha].checked_at))
+        self._reused_paths.update(f"{root}/commits/{sha}/check-runs" for sha in refs.keys() - due)
         for sha in due:
             try:
                 runs = self._list(
@@ -567,7 +623,23 @@ class FleetGitHubCollector:
             self._snapshots[snapshot.repo_slug] = snapshot
         return snapshot
 
+    def _prune_pages(self, root: str) -> None:
+        origin = GITHUB_API_ORIGIN
+        # Keep ETags for hydrated evidence reused by the watermark and check
+        # schedules. Drop unvisited pages for endpoints that were refreshed.
+        obsolete = [
+            url
+            for url in self._pages
+            if url.startswith(f"{origin}{root}/")
+            and url not in self._requested_pages
+            and url[len(origin) :].partition("?")[0] not in self._reused_paths
+        ]
+        for url in obsolete:
+            del self._pages[url]
+
     def _collect(self, slug: str) -> GitHubRepoSnapshot:
+        self._requested_pages.clear()
+        self._reused_paths.clear()
         root = f"/repos/{slug}"
         now = datetime.fromtimestamp(self._clock(), UTC)
         cutoff = (now - _HISTORY_WINDOW).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -578,7 +650,7 @@ class FleetGitHubCollector:
         action_runs: dict[int, GitHubActionRun] = {}
         checks = self._checks.setdefault(slug, {})
         pending = ["pull_requests", "action_runs", "check_runs", "releases", "deployments"]
-        capped: tuple[str, ...] = ()
+        capped: list[str] = []
         snapshot = previous
         refs: dict[str, datetime] = {}
 
@@ -589,18 +661,19 @@ class FleetGitHubCollector:
             snapshot = replace(snapshot, pull_requests=tuple(pull_requests.values()))
             pending.pop(0)
 
-            run_count = 0
-            for run in self._iter_list(
+            run_pages = self._list_pages(
                 f"{root}/actions/runs",
                 {"created": cutoff.strftime(">=%Y-%m-%dT%H:%M:%SZ")},
                 wrapper="workflow_runs",
-                page_limit=_ACTION_RUN_PAGE_LIMIT,
-            ):
-                collected_run = self._action_run(root, run, runs_by_id)
-                action_runs[collected_run.data["id"]] = collected_run
-                run_count += 1
-            if run_count >= _ACTION_RUN_PAGE_LIMIT * _PAGE_SIZE:
-                capped = ("action_runs",)
+            )
+            more = False
+            for page, has_next in islice(run_pages, _ACTION_RUN_PAGE_LIMIT):
+                more = has_next
+                for run in page:
+                    collected_run = self._action_run(root, run, runs_by_id)
+                    action_runs[collected_run.data["id"]] = collected_run
+            if more:
+                capped.append("action_runs")
             snapshot = replace(snapshot, action_runs=tuple(action_runs.values()))
             pending.pop(0)
 
@@ -610,9 +683,19 @@ class FleetGitHubCollector:
             self._checks[slug] = {sha: checks[sha] for sha in refs}
             pending.pop(0)
 
-            snapshot = replace(snapshot, releases=self._list(f"{root}/releases"))
+            releases, more = self._recent_history(
+                f"{root}/releases", cutoff, timestamp_field="published_at"
+            )
+            if more:
+                capped.append("releases")
+            snapshot = replace(snapshot, releases=releases)
             pending.pop(0)
-            snapshot = replace(snapshot, deployments=self._list(f"{root}/deployments"))
+            deployments, more = self._recent_history(
+                f"{root}/deployments", cutoff, timestamp_field="created_at"
+            )
+            if more:
+                capped.append("deployments")
+            snapshot = replace(snapshot, deployments=deployments)
         except GitHubRateLimited:
             # Checkpoint hydrated records so retrying a cold collection after a
             # rate limit can finish the remaining work without refetching them.
@@ -628,7 +711,8 @@ class FleetGitHubCollector:
                 self._publish(replace(snapshot, incomplete_sections=(*capped, *pending)))
             raise
 
-        return self._publish(replace(snapshot, incomplete_sections=capped))
+        self._prune_pages(root)
+        return self._publish(replace(snapshot, incomplete_sections=tuple(capped)))
 
     def collect_repo(self, repo_slug: str) -> GitHubRepoSnapshot:
         """Refresh one repository, retaining progress if GitHub rate-limits the requests."""

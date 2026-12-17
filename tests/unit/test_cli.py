@@ -1035,6 +1035,30 @@ def test_fleet_github_and_cost_options_round_trip(
     assert json.loads(dry_run)["config"]["github_token_file"] == str(token_file)
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+def test_print_fleet_unit_costs_allow_service_environment_unless_explicit(
+    capsys: pytest.CaptureFixture[str], explicit: bool
+) -> None:
+    args = ["--print-fleet-systemd-unit"]
+    if explicit:
+        args += ["--human-hourly-rate", "150", "--host-monthly-cost-usd", "0"]
+    assert cli.main(args, env={}) == 0
+    unit = capsys.readouterr().out
+    assert f"EnvironmentFile=-{cli.DEFAULT_FLEET_ENV_FILE}" in unit
+    command = next(line for line in unit.splitlines() if line.startswith("ExecStart="))
+    assert ("--human-hourly-rate" in command) is explicit
+    assert ("--host-monthly-cost-usd" in command) is explicit
+    service_config = cli.resolve_config(
+        _args(*shlex.split(command)[3:]),
+        {
+            "FACTORY_DASHBOARD_HUMAN_HOURLY_RATE": "175.5",
+            "FACTORY_DASHBOARD_HOST_MONTHLY_COST_USD": "725.25",
+        },
+    )
+    costs = (service_config.human_hourly_rate_usd, service_config.host_monthly_cost_usd)
+    assert costs == ((150.0, 0.0) if explicit else (175.5, 725.25))
+
+
 @pytest.mark.parametrize("option", ["--human-hourly-rate", "--host-monthly-cost-usd"])
 @pytest.mark.parametrize("value", ["nan", "inf", "-1", "bad"])
 def test_cost_options_require_finite_nonnegative_values(option: str, value: str) -> None:
@@ -1046,6 +1070,14 @@ def test_single_workspace_unit_preserves_explicit_human_rate() -> None:
     config = cli.resolve_config(_args("--human-hourly-rate", "90"), {})
     unit = cli.render_systemd_unit(config, python_executable="/python")
     assert "--human-hourly-rate 90.0" in unit
+
+
+def test_single_workspace_unit_keeps_unset_host_cost_unobserved() -> None:
+    config = cli.resolve_config(_args(), {})
+    assert config.host_monthly_cost_usd is None
+    assert "--host-monthly-cost-usd" not in cli.render_systemd_unit(
+        config, python_executable="/python"
+    )
 
 
 def test_fleet_startup_rejects_an_insecure_github_token_file(

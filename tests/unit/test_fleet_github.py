@@ -118,7 +118,8 @@ def full_repo(api: GitHub) -> None:
             "merged_by": {"login": "mergify[bot]"},
             "additions": 150,
             "deletions": 0,
-            "changed_files": 3,
+            "commits": 2,
+            "changed_files": 1,
         },
         ETag='"detail"',
     )
@@ -232,8 +233,12 @@ def full_repo(api: GitHub) -> None:
         },
         ETag='"check-merge"',
     )
-    api.set("/releases", [{"tag_name": "v0.5.0", "published_at": "today"}], ETag='"rels"')
-    api.set("/deployments", [{"id": 1234, "environment": "production"}], ETag='"deploys"')
+    api.set("/releases", [{"tag_name": "v0.5.0", "published_at": RUN_UPDATED_AT}], ETag='"rels"')
+    api.set(
+        "/deployments",
+        [{"id": 1234, "environment": "production", "created_at": RUN_UPDATED_AT}],
+        ETag='"deploys"',
+    )
 
 
 def test_collects_terminal_prs_and_fleet_evidence(token_file: Path) -> None:
@@ -247,7 +252,8 @@ def test_collects_terminal_prs_and_fleet_evidence(token_file: Path) -> None:
     assert pr.created_at == "2026-12-16T10:00:00Z"
     assert pr.updated_at == pr.closed_at == pr.merged_at == "2026-12-16T12:00:00Z"
     assert pr.head_ref_name == "hta/gc/fd-2k8" and pr.merged_by == "mergify[bot]"
-    assert (pr.additions, pr.deletions, pr.changed_files) == (150, 0, 3)
+    assert (pr.additions, pr.deletions, pr.changed_files) == (150, 0, 1)
+    assert pr.incomplete_sections == closed.incomplete_sections == ()
     assert pr.timeline == ({"event": "ready_for_review"},)
     assert pr.files == ({"filename": "src/example.py"},)
     assert [comment.data["body"] for comment in pr.human_comments] == [
@@ -338,7 +344,35 @@ def test_etags_and_watermarks_survive_304_and_refresh_changed_evidence(token_fil
     assert third.pull_requests[0].human_comments[0].data["body"] == "new human comment"
     assert api.paths()["/pulls/1"] == api.paths()["/pulls/1/files"] == 1
     assert api.paths()["/pulls/2"] == 0 and api.paths()["/actions/runs/1/jobs"] == 1
+    assert all(req.get_header("If-none-match") for req in api.requests)
     assert collector.get_snapshot(REPO) == third
+
+
+@pytest.mark.parametrize(
+    ("commits", "files", "incomplete"),
+    [(250, 3000, ()), (251, 3000, ("commits",)), (250, 3001, ("files",))],
+)
+def test_large_pr_reports_missing_commits_and_files(
+    token_file: Path, commits: int, files: int, incomplete: tuple[str, ...]
+) -> None:
+    api = GitHub()
+    full_repo(api)
+    api.set("/pulls", [{"number": 1, "updated_at": RUN_UPDATED_AT}])
+    api.set("/pulls/1", {"number": 1, "commits": commits, "changed_files": files})
+    for page, count in enumerate((100, 100, 50), start=1):
+        api.set("/pulls/1/commits", [{"sha": f"{page}-{i}"} for i in range(count)], page=page)
+    for page in range(1, 31):
+        api.set("/pulls/1/files", [{"filename": f"{page}-{i}.py"} for i in range(100)], page=page)
+
+    collector = gh.FleetGitHubCollector(token_file, opener=api, clock=lambda: NOW)
+    (pr,) = collector.collect_repo(REPO).pull_requests
+    assert (len(pr.commits), len(pr.files), pr.changed_files) == (250, 3000, files)
+    assert pr.incomplete_sections == incomplete
+    assert api.paths()["/pulls/1/commits"] == 3
+    assert api.paths()["/pulls/1/files"] == 30
+    api.requests.clear()
+    assert collector.collect_repo(REPO).pull_requests == (pr,)
+    assert api.paths()["/pulls/1/commits"] == api.paths()["/pulls/1/files"] == 0
 
 
 def test_closed_prs_stop_at_the_window_and_skip_old_prs_with_recent_updates(
@@ -373,6 +407,43 @@ def test_closed_prs_stop_at_the_window_and_skip_old_prs_with_recent_updates(
     assert snapshot.pull_requests == snapshot.action_runs == ()
     assert snapshot.check_runs == {}
     assert api.paths()["/pulls"] == 1
+
+
+def test_successful_refresh_evicts_expired_pages_for_only_that_repo(token_file: Path) -> None:
+    api = GitHub()
+    full_repo(api)
+    other_repo = REPO + "-mirror"
+    other_root = f"/repos/{other_repo}"
+    for (path, page), response in list(api.data.items()):
+        api.data[(path.replace(ROOT, other_root), page)] = response
+    now = NOW
+    collector = gh.FleetGitHubCollector(token_file, opener=api, clock=lambda: now)
+    collector.collect_repo(other_repo)
+    other_pages = set(collector._pages)
+    collector.collect_repo(REPO)
+    populated_pages = set(collector._pages) - other_pages
+    assert len(populated_pages) > 4
+
+    now += 40 * 86400
+    api.set("/actions/runs", {"workflow_runs": []})
+    api.set("/releases", {}, status=429, response_headers={"Retry-After": "300"})
+    with pytest.raises(gh.GitHubRateLimited):
+        collector.collect_repo(REPO)
+    assert populated_pages < set(collector._pages) - other_pages
+
+    now += 300
+    api.set("/releases", [], ETag='"empty-releases"')
+    for _ in range(7):
+        snapshot = collector.collect_repo(REPO)
+        assert snapshot.pull_requests == snapshot.action_runs == ()
+        assert snapshot.check_runs == {}
+        assert len(collector._pages) == len(other_pages) + 4
+        assert other_pages <= collector._pages.keys()
+        paths = {urlsplit(url).path for url in collector._pages.keys() - other_pages}
+        assert paths == {
+            f"{ROOT}/{path}" for path in ("pulls", "actions/runs", "releases", "deployments")
+        }
+        now += 86400
 
 
 def test_unchanged_workflow_window_does_not_recheck_historical_shas(token_file: Path) -> None:
@@ -456,6 +527,40 @@ def test_new_page_when_full_page_has_unchanged_etag(token_file: Path) -> None:
     assert len(collector.collect_repo(REPO).releases) == 100
     api.set("/releases", [{"id": 100}], page=2, ETag='"full-p2"')
     assert len(collector.collect_repo(REPO).releases) == 101
+
+
+def test_release_and_deployment_history_is_bounded_and_reports_caps(token_file: Path) -> None:
+    api = GitHub()
+    empty_repo(api)
+    old = "2026-11-11T23:59:59Z"
+    cutoff = "2026-11-12T00:00:00Z"
+    for path in ("/releases", "/deployments"):
+        records = [{"id": i, "created_at": old} for i in range(305)]
+        if path == "/releases":
+            records[200]["published_at"] = cutoff
+        else:
+            records[0]["created_at"] = cutoff
+        for index in range(0, len(records), 100):
+            page = index // 100 + 1
+            api.set(path, records[index : index + 100], page=page, ETag=f'"p{page}"')
+
+    collector = gh.FleetGitHubCollector(token_file, opener=api, clock=lambda: NOW)
+    snapshot = collector.collect_repo(REPO)
+    assert [release["id"] for release in snapshot.releases] == [200]
+    assert [deployment["id"] for deployment in snapshot.deployments] == [0]
+    assert snapshot.incomplete_sections == ("releases", "deployments")
+    api.requests.clear()
+    assert collector.collect_repo(REPO) == snapshot
+    assert api.paths()["/releases"] == api.paths()["/deployments"] == 3
+    assert all(
+        req.get_header("If-none-match") for req in api.requests if "/actions/" not in req.full_url
+    )
+
+    api.set("/releases", [], ETag='"releases-now-empty"')
+    api.set("/deployments", [], ETag='"deployments-now-empty"')
+    snapshot = collector.collect_repo(REPO)
+    assert snapshot.releases == snapshot.deployments == snapshot.incomplete_sections == ()
+    assert len(collector._pages) == 4
 
 
 @pytest.mark.parametrize(
