@@ -12,6 +12,7 @@ import sys
 import threading
 from collections.abc import Mapping, Sequence
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -1653,9 +1654,41 @@ def test_persist_replaces_only_audited_origins(tmp_path: Path, store: FleetOutco
     assert "stale" not in ids and "keep" in ids and len(ids) == 2
 
     empty = analyze_history(REPO, Timeline().reader(), [], now=NOW)
-    persist_report(store, empty)  # no outcomes, no CFR: nothing to write or delete
+    persist_report(store, empty, audited_ids=["o1", "o2"])
     with closing(sqlite3.connect(store.path)) as db:
         assert db.execute("SELECT COUNT(*) FROM failure_attributions").fetchone() == (2,)
+
+
+def test_empty_completed_audit_replaces_stale_quality_summary(
+    tmp_path: Path, store: FleetOutcomeStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, rows = build_remote(tmp_path)
+    seed(store, rows)
+    auditor = FleetGitAuditor(store, manager(tmp_path, root))
+    report = auditor.audit_repo(REPO, now=NOW)
+    report = replace(report, gate_relaxed=replace(report.gate_relaxed, alert=True))
+    persist_report(store, report)
+    [previous] = store.phase3_evidence(NOW)[3]
+    assert previous["gate_relaxed"]["alert"] is True
+    assert previous["pr_survival"]["30"]["all"]["n"] == 2
+
+    def missing_patch(*args: Any, **kwargs: Any) -> list[FileDiff]:
+        raise GitAuditError("missing patch")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(GitReader, "patch", missing_patch)
+        incomplete = auditor.audit_repo(REPO, now=NOW + DAY, fetch=False)
+    assert incomplete.audited == 0 and incomplete.incomplete_outcome_ids
+    assert store.phase3_evidence(NOW + DAY)[3] == [previous]
+
+    late = NOW + 121 * DAY
+    empty = auditor.audit_repo(REPO, now=late, fetch=False)
+    assert empty.audited == empty.skipped_commits == 0
+    persist_report(store, report)  # A delayed write must not restore the stale summary.
+    [current] = store.phase3_evidence(late)[3]
+    assert current["generated_utc"] != previous["generated_utc"]
+    assert current["gate_relaxed"]["alert"] is False
+    assert current["pr_survival"]["30"]["all"] == {"n": 0, "hits": 0, "rate": None}
 
 
 @pytest.mark.parametrize("failed_step", ["patch", "blame"])

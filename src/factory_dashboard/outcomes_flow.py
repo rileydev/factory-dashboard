@@ -489,6 +489,8 @@ def human_response_samples(
     clarifications: Iterable[dt.datetime],
     start: dt.datetime,
     end: dt.datetime,
+    *,
+    retry_dwell: dict[dt.datetime, float] | None = None,
 ) -> dict[str, list[float]]:
     owner_events = []
     retry_events = []
@@ -530,7 +532,10 @@ def human_response_samples(
     ):
         retry_events.append((opened, True))
 
-    def waits(events: Iterable[tuple[dt.datetime, bool]]) -> list[float]:
+    def waits(
+        events: Iterable[tuple[dt.datetime, bool]],
+        by_response: dict[dt.datetime, float] | None = None,
+    ) -> list[float]:
         pending = None
         samples = []
         for at, requested in sorted(events, key=lambda event: (event[0], not event[1])):
@@ -540,13 +545,16 @@ def human_response_samples(
                 pending = pending or at
             elif pending is not None:
                 if at >= start:
-                    samples.append((at - pending).total_seconds())
+                    dwell = (at - pending).total_seconds()
+                    samples.append(dwell)
+                    if by_response is not None:
+                        by_response[at] = dwell
                 pending = None
         return samples
 
     retry_responses = [(at, False) for at in retries]
     return {
-        "human_retry": waits([*retry_events, *retry_responses]),
+        "human_retry": waits([*retry_events, *retry_responses], retry_dwell),
         "needs_owner": waits(
             [*owner_events, *retry_responses, *((at, False) for at in clarifications)]
         ),

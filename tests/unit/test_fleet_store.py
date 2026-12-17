@@ -29,7 +29,7 @@ def test_schema_version_and_wal_are_persistent(store: FleetOutcomeStore) -> None
     reopened = FleetOutcomeStore(store.path)
     with closing(sqlite3.connect(reopened.path)) as db:
         assert db.execute("PRAGMA journal_mode").fetchone() == ("wal",)
-        assert db.execute("SELECT version FROM schema_version").fetchall() == [(4,)]
+        assert db.execute("SELECT version FROM schema_version").fetchall() == [(6,)]
         assert set(db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")) == {
             ("schema_version",),
             ("outcomes",),
@@ -40,11 +40,13 @@ def test_schema_version_and_wal_are_persistent(store: FleetOutcomeStore) -> None
             ("governance_audits",),
             ("interventions",),
             ("effort_calibrations",),
+            ("waste_events",),
+            ("quality_reports",),
         }
-        db.execute("INSERT INTO schema_version VALUES (5)")
+        db.execute("INSERT INTO schema_version VALUES (7)")
         db.commit()
     assert store.path.stat().st_mode & 0o777 == 0o600
-    with pytest.raises(ValueError, match="unsupported.*5"):
+    with pytest.raises(ValueError, match="unsupported.*7"):
         FleetOutcomeStore(store.path)
 
 
@@ -616,6 +618,45 @@ def test_forecast_keeps_earlier_progress_when_same_day_snapshot_is_replaced(
     assert store.forecast_mape(REPO, "wave") == 0.0
 
 
+def _remove_phase3_schema(db: sqlite3.Connection) -> None:
+    """Construct an older schema from the test's fully populated fixture."""
+    for name in (
+        "c_direct_usd",
+        "first_pass_usd",
+        "rework_usd",
+        "steering_min",
+        "steering_actions",
+        "survived_90d",
+        "unplanned_line_survival_90d",
+        "skip_marker_delta",
+    ):
+        db.execute(f"ALTER TABLE outcomes DROP COLUMN {name}")
+    db.execute("DROP TABLE waste_events")
+    db.execute("DROP TABLE quality_reports")
+    db.execute("ALTER TABLE interventions DROP COLUMN roi_evaluated_ts")
+    db.execute("ALTER TABLE interventions DROP COLUMN roi_result")
+
+
+def test_v5_upgrade_preserves_observed_deployment(store: FleetOutcomeStore) -> None:
+    deployment = {
+        "intervention_id": "v5",
+        "repo_scope": REPO,
+        "pack_sha": "new",
+        "deployed_ts": NOW - DAY,
+    }
+    store.record_sample(FleetSample(interventions=(deployment,)), now=NOW)
+    with closing(sqlite3.connect(store.path)) as db, db:
+        db.execute("ALTER TABLE interventions DROP COLUMN roi_evaluated_ts")
+        db.execute("ALTER TABLE interventions DROP COLUMN roi_result")
+        db.execute("UPDATE schema_version SET version = 5")
+
+    upgraded = FleetOutcomeStore(store.path)
+    _, _, (stored,), _ = upgraded.phase3_evidence(NOW)
+    assert stored["intervention_id"] == "v5"
+    assert stored["pack_sha"] == "new" and stored["verdict"] == "PENDING"
+    assert stored["roi_result"] is None and stored["roi_evaluated_ts"] is None
+
+
 def test_v1_upgrade_preserves_merge_time_and_discards_unverified_forecast(
     store: FleetOutcomeStore,
 ) -> None:
@@ -634,6 +675,7 @@ def test_v1_upgrade_preserves_merge_time_and_discards_unverified_forecast(
         db.execute("ALTER TABLE convoy_forecasts DROP COLUMN below_25pct_utc")
         db.execute("ALTER TABLE convoy_forecasts DROP COLUMN past_25pct_utc")
         db.execute("ALTER TABLE convoy_forecasts DROP COLUMN observed_completion_utc")
+        _remove_phase3_schema(db)
         db.execute("UPDATE schema_version SET version = 1")
         db.execute(
             """UPDATE convoy_forecasts SET forecast_at_25pct_utc = predicted_completion_utc,
@@ -685,6 +727,7 @@ def test_v2_upgrade_keeps_only_forecasts_with_verifiable_quarter_progress(
     with closing(sqlite3.connect(store.path)) as db, db:
         db.execute("ALTER TABLE convoy_forecasts DROP COLUMN past_25pct_utc")
         db.execute("ALTER TABLE convoy_forecasts DROP COLUMN observed_completion_utc")
+        _remove_phase3_schema(db)
         db.execute("UPDATE schema_version SET version = 2")
         db.execute(
             """UPDATE convoy_forecasts SET forecast_at_25pct_utc = predicted_completion_utc,
@@ -717,6 +760,7 @@ def test_v3_upgrade_preserves_observed_completion_and_clears_stale_inference(
     )
     with closing(sqlite3.connect(store.path)) as db, db:
         db.execute("ALTER TABLE convoy_forecasts DROP COLUMN observed_completion_utc")
+        _remove_phase3_schema(db)
         db.execute("UPDATE schema_version SET version = 3")
         db.execute(
             "UPDATE convoy_forecasts SET actual_completion_utc = ?, completion_source = 2 "

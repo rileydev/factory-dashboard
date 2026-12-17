@@ -656,7 +656,12 @@ class _DrainSpend:
     by_work: dict[str, list[_Spend]] = field(default_factory=lambda: defaultdict(list))
 
 
-def _drain_spend(records: Iterable[JsonObject], merged_ids: set[str]) -> _DrainSpend:
+def _drain_spend(
+    records: Iterable[JsonObject],
+    merged_ids: set[str],
+    *,
+    buckets_by_record: dict[int, SpendBucket] | None = None,
+) -> _DrainSpend:
     result = _DrainSpend()
     entries = []
     for record in records:
@@ -690,10 +695,12 @@ def _drain_spend(records: Iterable[JsonObject], merged_ids: set[str]) -> _DrainS
             attempt_state in _FAILED_ATTEMPTS
             or (attempt_state in {"abstained", "external_blocker"} and not run.pr_url.strip())
         )
-        if {"harness", "harness_crash", "harness_failure", "harness_error"} & {
-            outcome,
-            status,
-        } or _HARNESS_FAILURE.search(reason):
+        if (
+            record.get("harness_exception") is True
+            or {"harness", "harness_crash", "harness_failure", "harness_error", "harness_exception"}
+            & {outcome, status}
+            or _HARNESS_FAILURE.search(reason)
+        ):
             bucket = "harness"
             if run.is_resume and run.pr_url.strip():
                 # A resumed crash can still identify an existing reviewable PR.
@@ -721,6 +728,8 @@ def _drain_spend(records: Iterable[JsonObject], merged_ids: set[str]) -> _DrainS
         attempted.add(bead_id)
         if bucket not in {"harness", "zerodiff"} and not failed:
             reviewable.add(bead_id)
+        if buckets_by_record is not None:
+            buckets_by_record[id(record)] = bucket
         result.buckets[bucket] += cost
         phase_costs = record.get("phase_costs_usd")
         review = _number(phase_costs.get("review")) if isinstance(phase_costs, dict) else None
@@ -728,6 +737,15 @@ def _drain_spend(records: Iterable[JsonObject], merged_ids: set[str]) -> _DrainS
             review = None
         result.by_work[bead_id].append(_Spend(cost, run.wall_s, review))
     return result
+
+
+def drain_spend_buckets(
+    records: Iterable[JsonObject], merged_ids: Collection[str]
+) -> dict[int, SpendBucket]:
+    """Classify the same attempt records used by the spend-yield rollup."""
+    buckets: dict[int, SpendBucket] = {}
+    _drain_spend(records, set(merged_ids), buckets_by_record=buckets)
+    return buckets
 
 
 def build_outcomes_econ(

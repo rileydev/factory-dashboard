@@ -18,11 +18,12 @@ from http.client import HTTPConnection, HTTPResponse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from queue import SimpleQueue
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from factory_dashboard import __version__
+from factory_dashboard import __version__, fleet_server
 from factory_dashboard.fleet_aggregator import _aggregate_outcomes
 from factory_dashboard.fleet_github import (
     FleetGitHubCollector,
@@ -32,7 +33,7 @@ from factory_dashboard.fleet_github import (
 )
 from factory_dashboard.fleet_proxy import FleetProxy
 from factory_dashboard.fleet_server import FleetApp, FleetDashboardServer, create_fleet_server
-from factory_dashboard.fleet_store import FleetOutcomeStore
+from factory_dashboard.fleet_store import OUTCOME_RETENTION, FleetOutcomeStore, FleetSample
 from factory_dashboard.log_stream import SSE_KEEPALIVE
 from factory_dashboard.models import (
     FLEET_SCHEMA_VERSION,
@@ -1527,3 +1528,306 @@ def test_warehouse_persists_phase2_outcomes_used_by_http(
 def test_fleet_warehouse_is_disabled_by_default(fleet: FleetDashboardServer) -> None:
     assert fleet.app.outcome_store is None
     assert fleet.app.capacity_sampler is None
+
+
+def test_phase3_endpoints_use_warehouse_with_workspaces_offline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from factory_dashboard.fleet_store import FleetSample, _utc
+
+    day = dt.timedelta(days=1)
+    now = dt.datetime.now(dt.UTC)
+    repo = "owner/project"
+    state = tmp_path / "state"
+    state.mkdir()
+    secret = "eyJabcdefgh.aBcDeFGhi.abcdefg"
+    (state / "drain.log").write_text(secret)
+    config = DashboardConfig(
+        port=0,
+        state_dir=state,
+        outcomes_db_path=tmp_path / "outcomes.sqlite3",
+        fleet_cache_ttl_s=0,
+        fleet_mode=True,
+    )
+    server = create_fleet_server(config)
+    app = server.app
+    data = OutcomesSnapshot().to_dict()
+    data.update(
+        outcomes=[{"repo_slug": repo, "outcome_id": "fd-1", "title": secret}],
+        workspaces=[
+            {
+                "repo_slug": repo,
+                "slug": "offline",
+                "status": "stopped",
+                "secret_audit": {"scanned_files": 2, "violations": 1, "complete": True},
+                "config_compliance": {"hindsight_disabled": True, "a4_gc_optimal": True},
+                "scorecard": {"governance": {"a4_config_pct": 100}},
+                "visual": {"rounds": 2, "deterministic_pass_pct": 100, "axe_blocking_count": 0},
+            }
+        ],
+        repo_governance={
+            repo: {
+                "runson": True,
+                "github_hosted_minutes": 0,
+                "socket": False,
+                "protected_paths": True,
+            }
+        },
+    )
+    monkeypatch.setattr(app.aggregator, "get_outcomes", lambda: data)
+    monkeypatch.setattr(app.aggregator, "sample_warehouse", lambda _: FleetSample())
+    store = app.outcome_store
+    assert store is not None
+    store.record_sample(
+        FleetSample(
+            outcomes=(
+                {
+                    "repo_slug": repo,
+                    "outcome_id": f"{repo}:fd-1",
+                    "bead_id": "fd-1",
+                    "merged_ts": now - 100 * day,
+                    "convoy_id": "wave-1",
+                    "cohort": "agent_gc",
+                    "autonomy_level": "L0",
+                    "survived_30d": True,
+                    "survived_90d": True,
+                    "unplanned_line_survival_30d": 0.99,
+                    "unplanned_line_survival_90d": 0.96,
+                    "test_del_warning": True,
+                    "skip_marker_delta": 4,
+                    "steering_actions": 0,
+                    "outcome_points": 5,
+                },
+                {
+                    "repo_slug": repo,
+                    "outcome_id": f"{repo}:fd-2",
+                    "merged_ts": now - day,
+                    "invest_bucket": "bug",
+                    "h_proxy_min": 6,
+                    "c_direct_usd": 100,
+                    "cohort": "human",
+                    "skip_marker_delta": 4,
+                    "test_del_warning": True,
+                },
+            ),
+            waste_events=tuple(
+                {
+                    "event_id": f"harness-{i}",
+                    "repo_slug": repo,
+                    "category": "harness_exception",
+                    "ts_utc": now - i * day,
+                    "cash_usd": 10,
+                    "pr_number": i,
+                    "b2_uri": "b2://bucket/EXP-01/sample",
+                    "linked_bead_id": "ct-33h",
+                }
+                for i in (1, 2)
+            ),
+            interventions=(
+                {
+                    "intervention_id": "pilot",
+                    "repo_scope": repo,
+                    "deployed_ts": now - 2 * day,
+                    "pack_sha": "pack",
+                    "hypothesis": secret,
+                    "linked_bead_id": "ct-33h",
+                },
+            ),
+        ),
+        now=now,
+    )
+    summary = {
+        "repo_slug": repo,
+        "generated_utc": _utc(now),
+        "gate_relaxed": {"alert": True},
+        "pr_survival": {"30": {"all": {"hits": 1, "n": 1}}, "90": {"all": {"hits": 1, "n": 1}}},
+        "line_survival": {"90": {"all": {"eligible_lines": 100, "surviving_lines": 96, "n": 1}}},
+        "qar": {"14": {"hits": 1, "n": 1}, "30": {"hits": 1, "n": 1}},
+        "qar_pending": {"14": 1, "30": 1},
+    }
+    with store._connect() as db:
+        db.execute(
+            "INSERT INTO quality_reports VALUES (?, ?, ?)", (repo, _utc(now), json.dumps(summary))
+        )
+
+    with _running(server):
+        response, body = _request(server, "/api/fleet/outcomes")
+        assert response.status == 200 and secret.encode() not in body
+        outcomes = json.loads(body)
+        assert outcomes["qar"]["30"] == {"pct": 100, "n": 1, "pending": 1}
+        assert outcomes["gate_relaxed"] is True
+        assert outcomes["scorecard"]["quality"]["pr_survival_90d_pct"] == 100
+        assert outcomes["scorecard"]["quality"]["line_survival_90d_unplanned_pct"] == 96
+        assert outcomes["outcomes"][0]["survived_90d"] == 1
+        assert outcomes["autonomy_trajectory"][0]["wave"] == "wave-1"
+        assert outcomes["erosion"]["treadmill_alert"] is True
+        assert outcomes["governance_matrix"][0]["socket"] is False
+        assert outcomes["governance_matrix"][0]["visual_axe"] is True
+        assert outcomes["governance_matrix"][0]["test_flags"][0]["skip_marker_delta"] == 4
+        assert outcomes["scorecard"]["governance"]["secret_leaks"] >= 1
+
+        for endpoint in ("insights", "interventions"):
+            url = "/api/fleet/" + endpoint
+            response, body = _request(server, url)
+            assert response.status == 200 and secret.encode() not in body
+            result = json.loads(body)
+            assert result[endpoint] == outcomes[endpoint]
+            assert _request(server, url, method="HEAD")[1] == b""
+            assert _request(server, url, method="POST")[0].status == 405
+        assert outcomes["insights"][0]["monthly_recoverable_usd"] == 20
+        assert outcomes["interventions"][0]["verdict"] == "PENDING"
+
+        def offline(_: dt.datetime) -> tuple:
+            raise OSError(secret)
+
+        monkeypatch.setattr(store, "phase3_evidence", offline)
+        _, body = _request(server, "/api/fleet/insights")
+        assert json.loads(body)["warehouse_error"] == "Historical warehouse evidence unavailable"
+        assert secret.encode() not in body
+
+
+@pytest.mark.parametrize(
+    ("read_before_prune", "late_test_failure"),
+    [(False, False), (True, False), (True, True)],
+    ids=["prune-only", "read-first", "late-test-failure"],
+)
+def test_intervention_verdict_survives_retention_and_late_rollback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    read_before_prune: bool,
+    late_test_failure: bool,
+) -> None:
+    day = dt.timedelta(days=1)
+    now = dt.datetime.now(dt.UTC)
+    deployed = now - 60 * day
+    repo = "owner/project"
+    other = "owner/other"
+    config = DashboardConfig(
+        port=0,
+        state_dir=tmp_path,
+        outcomes_db_path=tmp_path / "outcomes.sqlite3",
+        fleet_cache_ttl_s=0,
+        fleet_mode=True,
+        human_hourly_rate_usd=120,
+    )
+    server = create_fleet_server(config)
+    app = server.app
+    store = app.outcome_store
+    assert store is not None
+    monkeypatch.setattr(app, "capacity_sampler", None)
+    raw = OutcomesSnapshot().to_dict()
+    monkeypatch.setattr(app.aggregator, "get_outcomes", lambda: raw)
+
+    class Clock:
+        @staticmethod
+        def now(_: dt.tzinfo) -> dt.datetime:
+            return now
+
+    monkeypatch.setattr(fleet_server, "dt", SimpleNamespace(datetime=Clock, UTC=dt.UTC))
+    deployment = {
+        "intervention_id": "rollout",
+        "repo_scope": "*",
+        "deployed_ts": deployed,
+        "pack_sha": "new",
+    }
+    rows = tuple(
+        {
+            "repo_slug": slug,
+            "outcome_id": f"{slug}:{pack}-{i}",
+            "merged_ts": deployed + offset * day,
+            "pack_sha": pack,
+            "lane": "quick",
+            "complexity_tier": "S",
+            "cohort": "agent_gc",
+            "c_direct_usd": cash,
+            "h_proxy_min": human,
+            "autonomy_level": "L0",
+            "survived_30d": True,
+            "cfr_flag_30d": False,
+            "unplanned_line_survival_30d": 1,
+            "test_del_warning": False,
+            "gate_flags": [
+                "rlean2",
+                "vis1",
+                "cov80",
+                "runson1",
+                "protected1",
+                "secrets1",
+                "socket1",
+            ],
+        }
+        for slug in (repo, other)
+        for pack, offset, cash, human in (("old", -2, 70, 10), ("new", 2, 40, 5))
+        for i in range(10)
+    )
+    store.record_sample(FleetSample(outcomes=rows, interventions=(deployment,)), now=now)
+    url = "/api/fleet/interventions"
+    contribution = (70 - 40 + (10 - 5) * 120 / 60) * 10 * 30 / 14
+
+    with _running(server):
+        published = None
+        if read_before_prune:
+            _, body = _request(server, url)
+            published = json.loads(body)["interventions"][0]
+            assert published["verdict"] == "ACCEPTED"
+            assert store.phase3_evidence(now)[2][0]["verdict"] == "ACCEPTED"
+        if late_test_failure:
+            store.upsert_outcomes([dict(rows[-1], test_del_warning=True)], now=now + day)
+
+        expected_verdict = "FALSE_ECONOMY_REJECT" if late_test_failure else "ACCEPTED"
+        now = deployed + OUTCOME_RETENTION - day
+        store.maintain(now=now)
+        remaining, _, (checkpoint,), _ = store.phase3_evidence(now)
+        assert len(remaining) == len(rows) // 2
+        assert checkpoint["verdict"] == expected_verdict
+
+        now += 20 * day
+        store.maintain(now=now)
+        reopened = FleetOutcomeStore(store.path, human_rate=config.human_hourly_rate_usd)
+        monkeypatch.setattr(app, "outcome_store", reopened)
+        retained, _, (stored,), _ = reopened.phase3_evidence(now)
+        assert retained == []
+        assert stored["roi_result"] == checkpoint["roi_result"]
+        verified = None if late_test_failure else pytest.approx(2 * contribution)
+        assert stored["verified_savings_usd_mo"] == verified
+        _, body = _request(server, url)
+        ledger = json.loads(body)
+        preserved = ledger["interventions"][0]
+        assert preserved["verdict"] == expected_verdict
+        if late_test_failure:
+            assert ledger["verified_savings_usd_mo"] == 0
+        elif published is not None:
+            assert preserved == published
+        assert preserved["estimated_savings_usd_mo"] == pytest.approx(2 * contribution)
+        assert preserved["confidence_intervals"]["verified_savings_usd_mo"] == pytest.approx(
+            [2 * contribution, 2 * contribution]
+        )
+        assert preserved["repo_savings_usd_mo"] == pytest.approx(
+            {repo: contribution, other: contribution}
+        )
+        assert not any(key.startswith("_") for key in preserved)
+
+        for index, slug in enumerate((repo, other), start=1):
+            # The baseline was attested on expired shipments and never registered as a deploy.
+            rollback = dict(
+                deployment,
+                intervention_id=f"rollback-{index}",
+                repo_scope=slug,
+                deployed_ts=now,
+                pack_sha="old",
+            )
+            reopened.record_sample(FleetSample(interventions=(deployment, rollback)), now=now)
+            _, body = _request(server, url)
+            ledger = json.loads(body)
+            retained_rollout = next(
+                r for r in ledger["interventions"] if r["intervention_id"] == "rollout"
+            )
+            assert retained_rollout["verdict"] == expected_verdict
+            assert (
+                retained_rollout["verified_savings_usd_mo"] == preserved["verified_savings_usd_mo"]
+            )
+            assert (
+                retained_rollout["repo_rollbacks"][slug]["intervention_id"] == f"rollback-{index}"
+            )
+            expected_savings = 0 if late_test_failure else (2 - index) * contribution
+            assert ledger["verified_savings_usd_mo"] == pytest.approx(expected_savings)

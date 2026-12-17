@@ -607,6 +607,33 @@ const data = {
             const governance = { ...scorecard.governance, retired_model_calls: null };
             const json = kind === "fleet" ? {
               ...data, scorecard: { ...scorecard, governance: { ...governance, a4_config_pct: 0 } },
+              autonomy_trajectory: [
+                { repo_slug: "owner/repo", wave: "Wave 1", end_utc: "2026-11-06",
+                  tar_pct: 43, survival_pct: 84, n: 12, matured_n: 12, hspao: 1.7 },
+                { repo_slug: "owner/repo", wave: "Wave 2", end_utc: "2026-11-13",
+                  tar_pct: 72, survival_pct: 96, n: 15, matured_n: 17, hspao: 0.4 },
+              ],
+              erosion: { trend: [
+                { end_utc: "2026-12-09", prod_maint_pct: 38, factory_tax_pct: 20 },
+                { end_utc: "2026-12-16", prod_maint_pct: 55, factory_tax_pct: 26 },
+              ], n: 15, priced_n: 14, treadmill_alert: true, severity: "critical",
+                prod_maint_pct: 55, factory_tax_pct: 26, treadmill_ratio: 0.83 },
+              insights: [{ title: "Harness exceptions", monthly_recoverable_usd: 84, n: 2,
+                examples: [{ repo_slug: "owner/repo", pr_number: 12, bead_id: "fd-12" }],
+                b2_uris: ["b2://sample/EXP-01/transcript", "javascript:alert(1)"],
+                linked_beads: ["ct-33h", "fd-9z"],
+                linked_bead_refs: [{ repo_slug: "owner/repo", bead_id: "ct-33h" },
+                  { repo_slug: "owner/other", bead_id: "fd-9z" }] }],
+              interventions: [{ repo_scope: "*", category: "R_lean",
+                n_pre: 10, n_post: 12, verdict: "ACCEPTED", quality_non_regression_ok: true,
+                verified_savings_usd_mo: 910, current_savings_usd_mo: 600, delta_h_proxy_pct: -10,
+                repo_rollbacks: {
+                  "owner/repo": { deployed_ts: stamp, intervention_id: "rollback" },
+                } }],
+              verified_savings_usd_mo: 600,
+              governance_matrix: [{ repo_slug: "owner/repo", runson: true,
+                secrets: false, test_integrity: false, github_hosted_minutes: 0 }],
+              roi_human_hourly_rate_usd: 150,
             } : {
               ...data, workspaces: undefined, scorecard: { ...scorecard, governance },
             };
@@ -629,7 +656,8 @@ const data = {
           kind === "fleet" ? /A4 policy 0\.0% · Breach/ : /A4 policy — · Unavailable/);
         assert.match(await root.locator(".outcomes-guardrail").innerText(), /GATE_RELAXED/);
         assert.ok(requests.includes(prefix + endpoint));
-        const panels = ["Outcomes & Flow", "Autonomy & Quality", "Economics & Mix", "Governance"];
+        const panels = ["Outcomes & Flow", "Autonomy & Quality", "Economics & Mix",
+          kind === "fleet" ? "Insights & Governance" : "Governance"];
         for (const panel of panels) {
           const tab = root.getByRole("tab", { name: panel, exact: true });
           await tab.click();
@@ -640,6 +668,11 @@ const data = {
             assert.ok(await view.getByRole("link", { name: "PR #12" }).isVisible());
             assert.equal(await view.locator('a[href^="javascript:"]').count(), 0);
           } else if (panel === panels[1]) {
+            if (kind === "fleet") {
+              assert.ok(await view.getByRole("img", { name: /30-day PR survival/ }).isVisible());
+              assert.equal(await view.locator(".trajectory-line").count(), 1);
+              assert.equal(await view.locator(".silent").count(), 1);
+            }
             assert.ok(await view.getByText(data.outcomes[0].title, { exact: true }).isVisible());
             assert.equal(await view.locator("img").count(), 0);
             assert.equal(await page.evaluate(() => globalThis.outcomesPayloadRan), undefined);
@@ -648,6 +681,10 @@ const data = {
             await view.getByRole("button", { name: "All autonomy levels" }).click();
             assert.ok(await view.getByText("Manual merge", { exact: true }).isVisible());
           } else if (panel === panels[2]) {
+            if (kind === "fleet") {
+              assert.ok(await view.getByText("Treadmill Alert · critical").isVisible());
+              assert.equal(await view.locator(".erosion-threshold").count(), 1);
+            }
             const slider = view.getByRole("slider");
             assert.equal(await slider.inputValue(), "150");
             await slider.fill("200");
@@ -661,6 +698,19 @@ const data = {
             assert.equal(await csv.getAttribute("href"), prefix + endpoint + ".csv?view=scorecard");
             if (kind === "fleet") {
               assert.ok(await view.getByText("Older workspace").isVisible());
+              assert.equal(await view.getByRole("link", { name: "EXP-01 transcript 1" })
+                .getAttribute("href"), "b2://sample/EXP-01/transcript");
+              assert.equal(await view.locator('a[href^="javascript:"]').count(), 0);
+              assert.ok(await view.getByRole("link", { name: "ct-33h" }).isVisible());
+              assert.match(await view.getByRole("link", { name: "fd-9z" }).getAttribute("href"),
+                /github\.com\/owner\/other\/issues\?q=fd-9z$/);
+              assert.ok(await view.getByText("Verified Monthly Savings").isVisible());
+              const savings = view.getByText("$910.00 · $600.00 active", { exact: true });
+              assert.ok(await savings.isVisible());
+              await view.getByText("* · R_lean", { exact: true }).click();
+              assert.ok(await view.getByText(/^owner\/repo rolled back /).isVisible());
+              assert.ok(await view.getByRole("region", { name: "Repository policy compliance" })
+                .getByText("Breach").first().isVisible());
             }
           }
           const overflow = await page.evaluate(() =>

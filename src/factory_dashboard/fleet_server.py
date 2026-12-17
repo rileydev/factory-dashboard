@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import csv
+import datetime as dt
 import hashlib
 import io
 import json
 import mimetypes
 import os
 import socket
+import sqlite3
 import stat
 import threading
-from collections.abc import Callable, Iterator
+import time
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import suppress
 from functools import partial
 from http import HTTPStatus
@@ -33,13 +36,19 @@ from factory_dashboard.fleet_proxy import (
     parse_fleet_proxy_path,
     strip_upstream_headers,
 )
-from factory_dashboard.fleet_store import CapacitySampler, FleetOutcomeStore
+from factory_dashboard.fleet_store import CapacitySampler, FleetOutcomeStore, Row
 from factory_dashboard.log_stream import SSE_KEEPALIVE, format_sse_event
 from factory_dashboard.models import (
     FLEET_SCHEMA_VERSION,
     DashboardConfig,
     FleetAnalyticsSnapshot,
     FleetOverviewSnapshot,
+)
+from factory_dashboard.outcomes_roi import (
+    SecretAudit,
+    audit_state,
+    enrich_snapshot,
+    scrub_audit_text,
 )
 from factory_dashboard.security import (
     SECURITY_HEADERS,
@@ -282,7 +291,15 @@ class FleetApp:
         self._sse_lock = threading.Lock()
         self._sse_connections: set[socket.socket] = set()
         self.outcome_store = (
-            FleetOutcomeStore(config.outcomes_db_path) if config.outcomes_db_path else None
+            FleetOutcomeStore(config.outcomes_db_path, human_rate=config.human_hourly_rate_usd)
+            if config.outcomes_db_path
+            else None
+        )
+        self._outcomes_lock = threading.Lock()
+        self._phase3_cache: tuple[float, dict[str, Any], dict[str, Any]] | None = None
+        self._state_audit = SecretAudit(0, 0, False)
+        self._secret_worker = threading.Thread(
+            target=self._audit_state, name="fleet-state-audit", daemon=True
         )
         self.capacity_sampler = (
             CapacitySampler(
@@ -342,6 +359,56 @@ class FleetApp:
             return _scrub_overview_strings(data, env_token)
         return data
 
+    def _audit_state(self) -> None:
+        while not self.shutdown_event.is_set():
+            self._state_audit = audit_state(self.config.state_dir)
+            self.shutdown_event.wait(60)
+
+    def _outcomes_data(self) -> dict[str, Any]:
+        raw = self.aggregator.get_outcomes()
+        with self._outcomes_lock:
+            cache = self._phase3_cache
+            now = time.monotonic()
+            if cache and cache[1] is raw and now - cache[0] < self.config.fleet_cache_ttl_s:
+                return cache[2]
+            at = dt.datetime.now(dt.UTC)
+            evidence = ([], [], [], [])
+            unavailable = False
+            if self.outcome_store is not None:
+                try:
+                    evidence = self.outcome_store.phase3_evidence(at)
+                except (OSError, ValueError, sqlite3.Error):
+                    unavailable = True
+            token = self.discovery.get_token()
+
+            def scrub(value: str) -> str:
+                return scrub_audit_text(self.aggregator._scrub(value, token))
+
+            def record_interventions(ledger: Sequence[Row]) -> None:
+                nonlocal unavailable
+                if self.outcome_store is not None and not unavailable:
+                    try:
+                        self.outcome_store.record_intervention_results(
+                            scrub_outcomes(scrub_outcomes(list(ledger), scrub=scrub)), now=at
+                        )
+                    except (OSError, ValueError, sqlite3.Error):
+                        unavailable = True
+
+            data = enrich_snapshot(
+                raw,
+                *evidence,
+                at,
+                self._state_audit,
+                human_rate=self.config.human_hourly_rate_usd,
+                record_interventions=record_interventions,
+            )
+            if unavailable:
+                data["warehouse_error"] = "Historical warehouse evidence unavailable"
+            data = scrub_outcomes(data, scrub=scrub)
+            data = scrub_outcomes(data)
+            self._phase3_cache = (now, raw, data)
+            return data
+
     def _analytics_data(self) -> dict[str, Any]:
         analytics = self._overview_data().get("analytics")
         if not isinstance(analytics, dict):
@@ -383,8 +450,10 @@ class FleetDashboardServer(ThreadingHTTPServer):
 
     def serve_forever(self, poll_interval: float = 0.5) -> None:
         sampler = self.app.capacity_sampler
-        if sampler is not None and not self.app.shutdown_event.is_set():
-            sampler.start()
+        if not self.app.shutdown_event.is_set():
+            self.app._secret_worker.start()
+            if sampler is not None:
+                sampler.start()
         try:
             super().serve_forever(poll_interval)
         finally:
@@ -397,6 +466,8 @@ class FleetDashboardServer(ThreadingHTTPServer):
         self._join_sampler()
 
     def _join_sampler(self) -> None:
+        if self.app._secret_worker.ident is not None:
+            self.app._secret_worker.join()
         sampler = self.app.capacity_sampler
         if sampler is not None and sampler.ident is not None:
             sampler.join()
@@ -539,7 +610,11 @@ class _FleetHandler(BaseHTTPRequestHandler):
         elif path == "/api/fleet/analytics.csv":
             self._analytics_csv(query)
         elif path == "/api/fleet/outcomes":
-            self._json(scrub_outcomes(self._app.aggregator.get_outcomes()))
+            self._json(self._app._outcomes_data())
+        elif path == "/api/fleet/insights":
+            self._phase3_data("insights")
+        elif path == "/api/fleet/interventions":
+            self._phase3_data("interventions", "verified_savings_usd_mo")
         elif path == "/api/fleet/outcomes.csv":
             self._outcomes_csv(query)
         elif path == "/api/fleet/events":
@@ -551,6 +626,16 @@ class _FleetHandler(BaseHTTPRequestHandler):
 
     do_HEAD = do_GET
 
+    def _phase3_data(self, *keys: str) -> None:
+        data = self._app._outcomes_data()
+        metadata = (
+            "schema_version",
+            "generated_utc",
+            "warehouse_error",
+            "roi_human_hourly_rate_usd",
+        )
+        self._json({key: data[key] for key in (*metadata, *keys) if key in data})
+
     def _outcomes_csv(self, query: str) -> None:
         views = parse_qs(query, keep_blank_values=True).get("view", ["outcomes"])
         if len(views) != 1 or views[0] not in OUTCOMES_CSV_VIEWS:
@@ -559,7 +644,7 @@ class _FleetHandler(BaseHTTPRequestHandler):
             )
             return
         view = views[0]
-        data = scrub_outcomes(self._app.aggregator.get_outcomes())
+        data = self._app._outcomes_data()
         self._send_body(
             200,
             "text/csv; charset=utf-8",

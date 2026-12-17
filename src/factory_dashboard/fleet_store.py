@@ -18,8 +18,10 @@ from itertools import batched
 from pathlib import Path
 from typing import Any
 
+from factory_dashboard.models import DEFAULT_HUMAN_HOURLY_RATE_USD
+
 logger = logging.getLogger(__name__)
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 6
 SAMPLE_INTERVAL_S = 60
 OUTCOME_RETENTION = dt.timedelta(days=365)
 CAPACITY_RETENTION = dt.timedelta(days=90)
@@ -27,6 +29,43 @@ ROLLING_WINDOWS = (14, 30, 90)
 
 type Row = Mapping[str, Any]
 type ConvoyKey = tuple[str, str]
+
+_PHASE3_SCHEMA = (
+    """
+    CREATE TABLE waste_events (
+        event_id TEXT PRIMARY KEY NOT NULL, repo_slug TEXT NOT NULL, ts_utc TEXT NOT NULL,
+        category TEXT, spend_bucket TEXT, bead_id TEXT, pr_number INTEGER, cash_usd REAL,
+        c_direct_usd REAL, steering_min REAL, dwell_s REAL, direction TEXT, b2_uri TEXT,
+        linked_bead_id TEXT
+    )
+    """,
+    "CREATE INDEX waste_events_ts ON waste_events(ts_utc)",
+    """
+    CREATE TABLE quality_reports (
+        repo_slug TEXT PRIMARY KEY NOT NULL, generated_utc TEXT NOT NULL, summary TEXT NOT NULL
+    )
+    """,
+)
+
+INTERVENTION_FIELDS = (
+    "intervention_id",
+    "deployed_ts",
+    "repo_scope",
+    "category",
+    "pack_sha",
+    "effective_config_sha",
+    "linked_bead_id",
+    "hypothesis",
+)
+_INTERVENTION_IDENTITY = ("deployed_ts", "repo_scope", "pack_sha", "effective_config_sha")
+_INTERVENTION_VERDICT = (
+    "verdict",
+    "delta_c_direct_pct",
+    "delta_h_proxy_pct",
+    "delta_rework_mult",
+    "quality_non_regression_ok",
+    "verified_savings_usd_mo",
+)
 
 _SCHEMA = (
     """
@@ -41,7 +80,9 @@ _SCHEMA = (
         review_rounds INTEGER, ci_cycles INTEGER, pack_sha TEXT, effective_config_sha TEXT,
         gate_flags TEXT, survived_7d INTEGER, survived_30d INTEGER,
         unplanned_line_survival_30d REAL, cfr_flag_30d INTEGER, test_del_warning INTEGER,
-        first_seen_utc TEXT NOT NULL, merged_ts_source TEXT
+        first_seen_utc TEXT NOT NULL, merged_ts_source TEXT, c_direct_usd REAL,
+        first_pass_usd REAL, rework_usd REAL, steering_min REAL, steering_actions INTEGER,
+        survived_90d INTEGER, unplanned_line_survival_90d REAL, skip_marker_delta INTEGER
     )
     """,
     "CREATE INDEX outcomes_merged ON outcomes(merged_ts)",
@@ -129,6 +170,8 @@ class FleetSample:
     capacity: tuple[Row, ...] = ()
     outcomes: tuple[Row, ...] = ()
     convoys: tuple[Row, ...] = ()
+    waste_events: tuple[Row, ...] = ()
+    interventions: tuple[Row, ...] = ()
 
 
 def _instant(value: Any) -> dt.datetime | None:
@@ -247,8 +290,9 @@ def _upsert(
 class FleetOutcomeStore:
     """Use short-lived connections so readers can run alongside the sampler."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, human_rate: float = DEFAULT_HUMAN_HOURLY_RATE_USD) -> None:
         self.path = Path(path).absolute()
+        self.human_rate = human_rate
         self._check_path()
         # Give newly created databases private permissions independently of umask.
         fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
@@ -260,15 +304,20 @@ class FleetOutcomeStore:
             db.execute("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY)")
             version = db.execute("SELECT MAX(version) FROM schema_version").fetchone()[0]
             if version is None:
-                for statement in _SCHEMA:
+                for statement in (*_SCHEMA, *_PHASE3_SCHEMA):
                     db.execute(statement)
+                self._migrate_v5(db)
                 db.execute("INSERT INTO schema_version VALUES (?)", (SCHEMA_VERSION,))
-            elif version in (1, 2, 3):
+            elif version in (1, 2, 3, 4, 5):
                 if version == 1:
                     self._migrate_v1(db)
                 if version <= 2:
                     self._migrate_v2(db)
-                self._migrate_v3(db)
+                if version <= 3:
+                    self._migrate_v3(db)
+                if version <= 4:
+                    self._migrate_v4(db)
+                self._migrate_v5(db)
                 db.execute("INSERT INTO schema_version VALUES (?)", (SCHEMA_VERSION,))
             elif version != SCHEMA_VERSION:
                 raise ValueError(f"unsupported Fleet outcomes schema version: {version}")
@@ -346,6 +395,70 @@ class FleetOutcomeStore:
             )
             """
         )
+
+    @staticmethod
+    def _migrate_v4(db: sqlite3.Connection) -> None:
+        for name, affinity in (
+            ("c_direct_usd", "REAL"),
+            ("first_pass_usd", "REAL"),
+            ("rework_usd", "REAL"),
+            ("steering_min", "REAL"),
+            ("steering_actions", "INTEGER"),
+            ("survived_90d", "INTEGER"),
+            ("unplanned_line_survival_90d", "REAL"),
+            ("skip_marker_delta", "INTEGER"),
+        ):
+            db.execute(f"ALTER TABLE outcomes ADD COLUMN {name} {affinity}")
+        for statement in _PHASE3_SCHEMA:
+            db.execute(statement)
+
+    @staticmethod
+    def _migrate_v5(db: sqlite3.Connection) -> None:
+        db.execute("ALTER TABLE interventions ADD COLUMN roi_evaluated_ts TEXT")
+        db.execute("ALTER TABLE interventions ADD COLUMN roi_result TEXT")
+
+    @staticmethod
+    def _interventions(db: sqlite3.Connection) -> list[dict[str, Any]]:
+        return [
+            {**row, "roi_result": json.loads(row["roi_result"]) if row["roi_result"] else None}
+            for row in db.execute("SELECT * FROM interventions")
+        ]
+
+    def phase3_evidence(
+        self, now: dt.datetime
+    ) -> tuple[
+        list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]
+    ]:
+        """Read one committed snapshot of the warehouse's Phase 3 inputs."""
+        with self._connect() as db:
+            db.execute("BEGIN")
+            return (
+                [
+                    dict(row)
+                    for row in db.execute(
+                        "SELECT * FROM outcomes WHERE merged_ts > ? AND merged_ts <= ?"
+                        " ORDER BY merged_ts, outcome_id",
+                        (_utc(now - OUTCOME_RETENTION), _utc(now)),
+                    )
+                ],
+                [
+                    dict(row)
+                    for row in db.execute(
+                        "SELECT * FROM waste_events WHERE ts_utc > ? AND ts_utc <= ?"
+                        " ORDER BY ts_utc, event_id",
+                        (_utc(now - dt.timedelta(days=120)), _utc(now)),
+                    )
+                ],
+                self._interventions(db),
+                [
+                    json.loads(row["summary"])
+                    for row in db.execute(
+                        "SELECT summary FROM quality_reports WHERE generated_utc <= ?"
+                        " ORDER BY repo_slug",
+                        (_utc(now),),
+                    )
+                ],
+            )
 
     def _check_path(self) -> None:
         # Check every component and each SQLite sidecar before opening an
@@ -540,9 +653,63 @@ class FleetOutcomeStore:
             _upsert(
                 db, "capacity_samples", ({**row, "ts_utc": observed} for row in sample.capacity)
             )
+            _upsert(db, "waste_events", sample.waste_events)
+            _upsert(
+                db,
+                "interventions",
+                (
+                    {**{key: row.get(key) for key in INTERVENTION_FIELDS}, "verdict": "PENDING"}
+                    for row in sample.interventions
+                ),
+                keep=(*_INTERVENTION_IDENTITY, "verdict"),
+            )
             for convoy in sample.convoys:
                 self._write_forecast(db, convoy, now)
             self._refresh_convoy_merges(db, affected, observed)
+
+    @staticmethod
+    def _write_intervention_results(
+        db: sqlite3.Connection, results: Iterable[Row], now: dt.datetime
+    ) -> None:
+        observed = _utc(now)
+        assignments = ", ".join(f"{key} = ?" for key in _INTERVENTION_VERDICT)
+        for row in results:
+            if row["verdict"] == "PENDING" or row.get("_archived"):
+                continue
+            _upsert(
+                db,
+                "interventions",
+                [{key: row.get(key) for key in INTERVENTION_FIELDS}],
+                keep=_INTERVENTION_IDENTITY,
+            )
+            db.execute(
+                f"UPDATE interventions SET {assignments}, roi_evaluated_ts = ?, roi_result = ?"
+                " WHERE intervention_id = ?"
+                " AND (roi_evaluated_ts IS NULL OR roi_evaluated_ts <= ?)",
+                (
+                    *(row[key] for key in _INTERVENTION_VERDICT),
+                    observed,
+                    json.dumps(row, allow_nan=False),
+                    row["intervention_id"],
+                    observed,
+                ),
+            )
+
+    def record_intervention_results(self, results: Iterable[Row], *, now: dt.datetime) -> None:
+        """Checkpoint mature comparisons while all of their evidence is still retained."""
+        cutoff = now - OUTCOME_RETENTION
+        complete = [
+            row
+            for row in results
+            if row["verdict"] != "PENDING"
+            and not row.get("_archived")
+            and (at := _instant(row.get("deployed_ts"))) is not None
+            and at - dt.timedelta(days=row["window_days"]) > cutoff
+        ]
+        if complete:
+            with self._connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                self._write_intervention_results(db, complete, now)
 
     def upsert_convoy_forecasts(
         self, rows: Iterable[Row], *, now: dt.datetime | None = None
@@ -774,6 +941,8 @@ class FleetOutcomeStore:
         """Delete expired outcomes and capacity history in one transaction."""
         now = _now(now)
         with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._checkpoint_interventions(db, now)
             outcomes = db.execute(
                 """
                 DELETE FROM outcomes
@@ -784,7 +953,47 @@ class FleetOutcomeStore:
             capacity = db.execute(
                 "DELETE FROM capacity_samples WHERE ts_utc < ?", (_utc(now - CAPACITY_RETENTION),)
             ).rowcount
+            db.execute(
+                "DELETE FROM waste_events WHERE ts_utc < ?", (_utc(now - OUTCOME_RETENTION),)
+            )
         return outcomes, capacity
+
+    def _checkpoint_interventions(self, db: sqlite3.Connection, now: dt.datetime) -> None:
+        from factory_dashboard.outcomes_roi import ROI_WINDOW_DAYS, evaluate_interventions
+
+        cutoff = now - OUTCOME_RETENTION
+        window = dt.timedelta(days=ROI_WINDOW_DAYS)
+        registry = self._interventions(db)
+        candidates: dict[str, dt.datetime] = {}
+        for row in registry:
+            if (deployed := _instant(row["deployed_ts"])) is None:
+                continue
+            checkpoint = row["roi_result"]
+            span = dt.timedelta(days=checkpoint["window_days"]) if checkpoint else window
+            start = deployed - span
+            evaluated = _instant(row["roi_evaluated_ts"])
+            # Reads checkpoint intact windows. Once pruning checkpoints a window
+            # at its retention boundary, later runs must keep that verdict.
+            if start <= cutoff and (evaluated is None or evaluated - OUTCOME_RETENTION < start):
+                candidates[row["intervention_id"]] = deployed
+        if not candidates:
+            return
+        rows = [
+            dict(row)
+            for row in db.execute(
+                "SELECT * FROM outcomes WHERE merged_ts >= ? AND merged_ts <= ?"
+                " ORDER BY merged_ts, outcome_id",
+                (_utc(min(candidates.values()) - window), _utc(now)),
+            )
+        ]
+        results = evaluate_interventions(
+            registry,
+            rows,
+            now,
+            human_rate=self.human_rate,
+            intervention_ids=candidates.keys(),
+        )
+        self._write_intervention_results(db, results, now)
 
     def maintain(self, *, now: dt.datetime | None = None) -> None:
         """Prune daily and compact only after substantial space has been freed."""

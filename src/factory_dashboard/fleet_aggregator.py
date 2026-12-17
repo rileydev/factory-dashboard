@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import hashlib
 import http.client
 import json
 import math
@@ -38,6 +39,7 @@ from factory_dashboard.fleet_github import (
     GitHubCollectionError,
     GitHubPullRequest,
     GitHubRepoSnapshot,
+    _outcome_time,
 )
 from factory_dashboard.fleet_store import (
     FleetSample,
@@ -72,6 +74,7 @@ from factory_dashboard.outcomes_econ import (
     DEFAULT_RUNSON_RATES,
     acceptance_yield,
     drain_attempt_costs,
+    drain_spend_buckets,
     human_event_minutes,
     reconcile_llm_spend,
     runson_job_cost,
@@ -98,6 +101,7 @@ from factory_dashboard.outcomes_quality import (
     runtime_jobs,
     socket_verdict,
 )
+from factory_dashboard.outcomes_roi import REPO, scrub_audit_text, valid_transcript
 from factory_dashboard.server import scrub_outcomes
 from factory_dashboard.telemetry import scrub_secret
 
@@ -222,6 +226,13 @@ _PHASE2_ATTEMPT_FIELDS = (
     "pushed_shas",
     "promotion_source",
     "tree_sha",
+    "run_id",
+    "attempt_id",
+    "harness_exception",
+    "b2_uri",
+    "transcript_uri",
+    "failure_bundle_uri",
+    "linked_bead_id",
 )
 _EVIDENCE_BUDGET = 256 * 1024
 
@@ -252,6 +263,7 @@ def add_workspace_outcome_evidence(
         if (_pr_ref(run, repo_slug) or run.get("merge_sha")) and (bead := _str(run.get("bead_id")))
     }
     window_runs = [run for at, run in completed if at >= start]
+    buckets = drain_spend_buckets((run for _, run in completed), shipped)
     costs = iter(drain_attempt_costs(window_runs))
     infra = duration(data["economics"].get("c_infra_used_usd")) or 0.0
     idle_infra = duration(data["economics"].get("c_infra_idle_tax_usd")) or 0.0
@@ -277,6 +289,12 @@ def add_workspace_outcome_evidence(
             continue
         attempt = {field: row[field] for field in _PHASE2_ATTEMPT_FIELDS if field in row}
         attempt["ts_utc"] = at.isoformat()
+        if bucket := buckets.get(id(row)):
+            attempt["spend_bucket"] = "harness" if row.get("harness_exception") is True else bucket
+        for key in ("b2_uri", "transcript_uri", "failure_bundle_uri"):
+            if key in attempt and not valid_transcript(attempt[key]):
+                attempt.pop(key)
+
         if cost is not None:
             if exact_cost is not None or legacy_cost is not None:
                 attempt["c_llm_usd"] = cost
@@ -311,10 +329,28 @@ def add_workspace_outcome_evidence(
                     "head_sha",
                     "deterministic_ok",
                     "vlm_verdict",
+                    "chair",
+                    "chair_id",
+                    "chair_verdicts",
+                    "b2_uri",
+                    "transcript_uri",
+                    "linked_bead_id",
+                    "cash_usd",
+                    "steering_min",
                 )
                 if field in row
             }
             unique[json.dumps(item, sort_keys=True)] = item
+        if kind == "review":
+            observed = {
+                (row.get("bead_id"), row.get("round_num", row.get("round")))
+                for row in unique.values()
+                if row.get("chair") or row.get("chair_id") or row.get("chair_verdicts")
+            }
+            for item in _list(_dict(data.get("chairs")).get("disagreements")):
+                row = _dict(item)
+                if (row.get("bead_id"), row.get("round_num")) not in observed:
+                    unique[json.dumps(row, sort_keys=True)] = row
         history[kind] = sorted(unique.values(), key=lambda row: row["ts_utc"])
     if not attempts and not prior_cost_attempts and not any(history.values()):
         return
@@ -511,7 +547,11 @@ def _phase2_ci_and_governance(
     )
     ambiguous_window: set[tuple[str, int]] = set()
     allocation_gap = False
+    result["repo_governance"] = {}
     for snapshot in snapshots:
+        previous = counts.copy()
+        hosted_before = hosted_seconds
+        bad_paths_before = len(violations)
         repo = snapshot.repo_slug
         by_sha: dict[str, set[int]] = defaultdict(set)
         by_commit: dict[str, set[int]] = defaultdict(set)
@@ -575,6 +615,31 @@ def _phase2_ci_and_governance(
                 lifetime_ci[ref] += cost
                 if in_window:
                     ci[ref] += cost
+        observed = counts - previous
+        paths_bad = len(violations) - bad_paths_before
+        minutes = (hosted_seconds - hosted_before) / 60
+        all_jobs = "action_runs" not in snapshot.incomplete_sections
+        all_paths = "pull_requests" not in snapshot.incomplete_sections
+        result["repo_governance"][repo] = {
+            "runson": False
+            if observed["jobs"] > observed["runson"]
+            else True
+            if observed["jobs"] and all_jobs
+            else None,
+            "github_hosted_minutes": minutes
+            if minutes or (all_jobs and observed["jobs"] and not observed["untimed_non_runson"])
+            else None,
+            "protected_paths": False
+            if paths_bad
+            else True
+            if observed["merged"] and observed["audited"] == observed["merged"] and all_paths
+            else None,
+            "socket": False
+            if observed["socket"] > observed["clean"]
+            else True
+            if observed["merged"] and observed["socket"] == observed["merged"] and all_paths
+            else None,
+        }
     score = result["scorecard"]["governance"]
     score.update(
         runson_runtime_pct=_pct(counts["runson"], counts["jobs"]),
@@ -617,6 +682,14 @@ def _phase2_drain_details(
     attempts: Sequence[dict[str, Any]],
     history: dict[str, list[dict[str, Any]]],
 ) -> None:
+    priced = [run for run in attempts if duration(run.get("c_llm_usd")) is not None]
+    if attempts and all(run.get("spend_bucket") for run in attempts):
+        row["rework_passes"] = sum(run["spend_bucket"] == "rework" for run in attempts)
+        if len(priced) == len(attempts):
+            for bucket, field in (("first_pass", "first_pass_usd"), ("rework", "rework_usd")):
+                row[field] = sum(
+                    run["c_llm_usd"] for run in priced if run["spend_bucket"] == bucket
+                )
     for field in ("pack_sha", "effective_config_sha", "promotion_source"):
         if values := [_str(run.get(field)) for run in attempts if _str(run.get(field))]:
             row[field] = values[-1]
@@ -938,6 +1011,178 @@ def _phase2_cash_and_acceptance(
     }
 
 
+def _deployment_interventions(snapshots: Sequence[GitHubRepoSnapshot]) -> list[Row]:
+    rows: list[Row] = []
+    for snapshot in snapshots:
+        for deployment in snapshot.deployments:
+            raw = deployment.get("payload")
+            if isinstance(raw, str):
+                try:
+                    raw = json.loads(raw)
+                except (ValueError, RecursionError):
+                    continue
+            detail = _dict(raw)
+            target = _str(detail.get("repo_scope") or snapshot.repo_slug).lower()
+            if not REPO.fullmatch(target) and target != "*":
+                continue
+            pack = _str(detail.get("pack_sha") or deployment.get("pack_sha"))
+            config = _str(
+                detail.get("effective_config_sha") or deployment.get("effective_config_sha")
+            )
+            at = _outcome_time(deployment, deployments=True)
+            identity = _int(deployment.get("id"))
+            if not at or not identity or not (pack or config):
+                continue
+            rows.append(
+                {
+                    "intervention_id": f"{snapshot.repo_slug}:deployment:{identity}",
+                    "deployed_ts": at.isoformat(),
+                    "repo_scope": target,
+                    "category": _str(detail.get("category"))[:100] or "configuration",
+                    "pack_sha": pack[:128],
+                    "effective_config_sha": config[:128],
+                    "linked_bead_id": _str(detail.get("linked_bead_id"))[:80],
+                    "hypothesis": _str(detail.get("hypothesis"))[:400],
+                    "verdict": "PENDING",
+                }
+            )
+    return rows
+
+
+def _evidence_event(repo: str, row: Row, category: str, key: str, **observed: Any) -> Row:
+    kind = "drain_attempt" if observed.get("spend_bucket") else category
+    identity = hashlib.sha256(f"{repo}/{kind}/{key}".encode()).hexdigest()
+    return {
+        "event_id": identity,
+        "repo_slug": repo,
+        "category": category,
+        "ts_utc": row.get("ts_utc"),
+        "bead_id": row.get("bead_id"),
+        "pr_number": row.get("pr_number"),
+        "linked_bead_id": row.get("linked_bead_id"),
+        "b2_uri": next(
+            (
+                row[k]
+                for k in ("b2_uri", "transcript_uri", "failure_bundle_uri")
+                if valid_transcript(row.get(k))
+            ),
+            None,
+        ),
+        **observed,
+    }
+
+
+def _drain_waste(
+    reports: Mapping[str, dict[str, Any]],
+    repos: Mapping[str, str],
+    refs_by_bead: Mapping[tuple[str, str], set[tuple[str, int]]],
+) -> list[Row]:
+    events: dict[str, Row] = {}
+    visual: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    chairs: dict[tuple[str, str, str, int], dict[str, dict[str, Any]]] = defaultdict(dict)
+
+    def record(repo: str, item: Row, kind: str, key: str, **fields: Any) -> None:
+        event = _evidence_event(repo, item, kind, key, **fields)
+        events[event["event_id"]] = event
+
+    for slug, report in reports.items():
+        if not (repo := repos.get(slug)):
+            continue
+        for kind in ("attempts", "prior_cost_attempts", "review_history", "visual_history"):
+            for raw in _list(report.get(kind)):
+                row = _dict(raw).copy()
+                bead = _str(row.get("bead_id"))
+                stamp = _str(row.get("ts_utc"))
+                if not stamp:
+                    continue
+                refs = refs_by_bead.get((slug, bead), set())
+                ref = _pr_ref(row, repo) or (next(iter(refs)) if len(refs) == 1 else None)
+                if ref and ref[0] == repo:
+                    row["pr_number"] = ref[1]
+                if kind in ("attempts", "prior_cost_attempts"):
+                    bucket = _str(row.get("spend_bucket"))
+                    llm = duration(row.get("c_llm_usd"))
+                    if llm is None:
+                        llm = duration(row.get("exact_cost_usd"))
+                    infra = duration(row.get("c_infra_usd"))
+                    category = {"rework": "draft_polish", "harness": "harness_exception"}.get(
+                        bucket, "attempt_spend"
+                    )
+                    attempt_id = row.get("attempt_id") or row.get("run_id")
+                    key = f"{bead}/{attempt_id or stamp}"
+                    direct = (
+                        (llm or 0) + (infra or 0) if llm is not None or infra is not None else None
+                    )
+                    if bucket:
+                        record(
+                            repo,
+                            row,
+                            category,
+                            key,
+                            spend_bucket=bucket,
+                            cash_usd=llm,
+                            c_direct_usd=direct,
+                        )
+                elif kind == "visual_history" and (tree := _str(row.get("tree_sha"))):
+                    visual[repo, tree].append(row)
+                elif kind == "review_history":
+                    round_number = _int(row.get("round_num", row.get("round")))
+                    identity = _str(
+                        row.get("attempt_id") or row.get("run_id") or row.get("head_sha")
+                    )
+                    if round_number > 0:
+                        chair = _str(row.get("chair") or row.get("chair_id"))
+                        for name, verdict in (
+                            _dict(row.get("chair_verdicts")) or {chair: row.get("verdict")}
+                        ).items():
+                            if name:
+                                chairs[repo, bead, identity, round_number][name] = {
+                                    **row,
+                                    "verdict": _str(verdict).upper(),
+                                }
+    for (repo, tree), rows in visual.items():
+        checks = []
+        for row in rows:
+            deterministic = row.get("deterministic_ok")
+            if type(deterministic) is bool:
+                checks.append((tree, "deterministic", "pass" if deterministic else "fail"))
+            checks.extend(
+                (tree, kind, _str(row.get(field)))
+                for kind, field in (
+                    ("overall", "verdict"),
+                    ("vlm", "vlm_verdict"),
+                )
+            )
+        if flaky_trees(checks)[0]:
+            item = max(rows, key=lambda r: _str(r.get("ts_utc")))
+            record(
+                repo,
+                item,
+                "visual_flake",
+                tree,
+                cash_usd=duration(item.get("cash_usd")),
+                steering_min=duration(item.get("steering_min")),
+            )
+    for (repo, bead, attempt, round_number), verdicts in chairs.items():
+        if len(verdicts) == 2 and {r["verdict"] for r in verdicts.values()} == {
+            "APPROVE",
+            "REQUEST_CHANGES",
+        }:
+            direction, item = next(
+                (name, r) for name, r in verdicts.items() if r["verdict"] == "REQUEST_CHANGES"
+            )
+            record(
+                repo,
+                item,
+                "chair_disagreement",
+                f"{bead}/{attempt}/{round_number}",
+                direction=direction,
+                cash_usd=duration(item.get("cash_usd")),
+                steering_min=duration(item.get("steering_min")),
+            )
+    return list(events.values())
+
+
 def _apply_phase2(
     result: dict[str, Any],
     sources: dict[str, dict[str, Any]],
@@ -1021,6 +1266,8 @@ def _apply_phase2(
     for row in result["outcomes"]:
         key = row["workspace_slug"], _str(row.get("bead_id"))
         _phase2_drain_details(row, runs_by_bead[key], history_by_bead[key])
+    result["_waste_events"] = _drain_waste(reports, repos, refs_by_bead)
+    result["_deployments"] = _deployment_interventions(snapshots)
     card = result["scorecard"]
     if any("GATE_RELAXED" in gate_flags(row.get("gate_flags")) for row in result["outcomes"]):
         card["autonomy"]["gate_relaxed"] = True
@@ -1131,14 +1378,35 @@ def _apply_pr_outcomes(
                 for run in runs[ref]
             ):
                 categories["HUMAN_OVERRIDE"] += 1
-            for name, samples in human_response_samples(
+            retry_dwell: dict[dt.datetime, float] = {}
+            waits = human_response_samples(
                 pr,
                 (action.at for action in actions if action.event.kind == "retry"),
                 (action.at for action in actions if action.category == "PRODUCTIVE_SPEC"),
                 start,
                 end,
-            ).items():
+                retry_dwell=retry_dwell,
+            )
+            for name, samples in waits.items():
                 intervals[name].extend(samples)
+            for action in window_actions:
+                if action.event.kind != "retry":
+                    continue
+                evidence = {
+                    **(old_rows[0] if old_rows else {}),
+                    "pr_number": pr.number,
+                    "ts_utc": action.at.isoformat(),
+                }
+                result["_waste_events"].append(
+                    _evidence_event(
+                        ref[0],
+                        evidence,
+                        "human_retry",
+                        action.event.event_id,
+                        steering_min=human_event_minutes([action.event]),
+                        dwell_s=retry_dwell.pop(action.at, None),
+                    )
+                )
         if not merged or not old_rows:
             if ref in generated:
                 human_delta += human_event_minutes(action.event for action in window_actions)
@@ -1219,6 +1487,9 @@ def _apply_pr_outcomes(
         minutes = fallback + human_event_minutes(action.event for action in window_actions)
         human_delta += minutes - old
         lead["h_proxy_min"] = minutes
+        lead["steering_min"] = minutes
+        if not {"timeline", "comments", "reviews"}.intersection(pr.incomplete_sections):
+            lead["steering_actions"] = len(window_actions)
 
     denominator = max(factory_shipped, sum(ladder.values()))
     total = categories.total()
@@ -1297,6 +1568,8 @@ def _aggregate_outcomes(parts: list[tuple[str, str, dict[str, Any]]]) -> dict[st
                 "status": status,
                 "scorecard": _dict(source.get("scorecard")),
                 "config_compliance": _dict(source.get("config_compliance")),
+                "secret_audit": _dict(source.get("secret_audit")),
+                "visual": _dict(source.get("visual")),
                 "pr_feed_available": pr_available if isinstance(pr_available, bool) else None,
             }
         )
@@ -1749,6 +2022,8 @@ def _warehouse_details(
             continue
         if repo := _str(source.get("repo_slug")):
             repos[slug] = repo
+        if repo := repos.get(slug):
+            next(w for w in data["workspaces"] if w["slug"] == slug)["repo_slug"] = repo
         if slug in capacity:
             for raw in _list(source.get("queue_aging")):
                 queue = _dict(raw)
@@ -1783,7 +2058,13 @@ def _warehouse_details(
         convoy.pop("closed_ts", None)
         convoy["actual_completion_utc"] = completion
         convoys.append(convoy)
-    return FleetSample(tuple(capacity.values()), tuple(outcomes), tuple(convoys))
+    return FleetSample(
+        tuple(capacity.values()),
+        tuple(outcomes),
+        tuple(convoys),
+        tuple(data.get("_waste_events", ())),
+        tuple(data.get("_deployments", ())),
+    )
 
 
 def _worker_previews(workers: Sequence[dict[str, Any]], scrub: _Scrub | None):
@@ -2844,13 +3125,15 @@ class FleetAggregator:
         data = self._outcomes_with_phase2(parts, repos)
 
         def scrub(value: str) -> str:
-            return scrub_text(self._scrub(value, token))
+            return scrub_audit_text(scrub_text(self._scrub(value, token)))
 
         data["outcomes"] = [
             {**scrub_outcomes(row, scrub=scrub), "merged_ts_source": row.get("merged_ts_source")}
             for row in data["outcomes"]
         ]
         data["convoys"] = scrub_outcomes(data["convoys"], scrub=scrub)
+        for key in ("_waste_events", "_deployments"):
+            data[key] = scrub_outcomes(data.get(key, []), scrub=scrub)
         return _warehouse_details(parts, data, repos, capacity)
 
     def close_warehouse_polls(self) -> None:
@@ -2920,6 +3203,13 @@ class FleetAggregator:
             for workspace in overview.workspaces:
                 if workspace.slug in repos and not repos[workspace.slug]:
                     repos[workspace.slug] = workspace.repo_slug.lower()
+        for workspace in data["workspaces"]:
+            workspace["repo_slug"] = repos.get(workspace["slug"]) or target_repos.get(
+                workspace["slug"], ""
+            )
+        for row in data["outcomes"]:
+            if not row.get("repo_slug") and (repo := repos.get(row["workspace_slug"])):
+                row["repo_slug"] = repo
         known = set(self.github_repositories) | set(repos.values()) | set(target_repos.values())
         for row in data["outcomes"] + data["convoys"]:
             if repo := _str(row.get("repo_slug")).lower():
