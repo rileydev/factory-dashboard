@@ -18,6 +18,8 @@ from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import suppress
+from functools import partial
+from io import BytesIO
 from itertools import chain
 from pathlib import Path
 from typing import Any
@@ -30,11 +32,19 @@ from factory_dashboard.analytics import (
     read_run_lines,
     scrub_text,
 )
+from factory_dashboard.fleet_discovery import _MAX_BODY_BYTES as _MAX_DISCOVERY_BYTES
 from factory_dashboard.fleet_github import (
     FleetGitHubCollector,
     GitHubCollectionError,
     GitHubPullRequest,
     GitHubRepoSnapshot,
+)
+from factory_dashboard.fleet_store import (
+    FleetSample,
+    Row,
+    convoy_completion,
+    convoy_eta,
+    convoy_progress,
 )
 from factory_dashboard.models import (
     DEFAULT_HUMAN_HOURLY_RATE_USD,
@@ -110,7 +120,10 @@ _HOST_ERROR_CAP = 240
 
 type _Scrub = Callable[[str], str]
 type _PollResult = tuple[
-    FleetWorkspaceSummary, tuple[FleetBlockerAlert, ...], FleetAnalyticsSnapshot | None
+    FleetWorkspaceSummary,
+    tuple[FleetBlockerAlert, ...],
+    FleetAnalyticsSnapshot | None,
+    dict[str, Any] | None,
 ]
 
 
@@ -1150,7 +1163,12 @@ def _apply_pr_outcomes(
                     l2_subtype=subtype if level == "L2" else "",
                     l3_subtype=subtype if level == "L3" else "",
                 )
-            row.update(pr_number=pr.number, pr_created_ts=pr.created_at, merged_ts=pr.merged_at)
+            row.update(
+                pr_number=pr.number,
+                pr_created_ts=pr.created_at,
+                merged_ts=pr.merged_at,
+                merged_ts_source="github",
+            )
             if pr.merge_commit_sha:
                 row["merge_sha"] = pr.merge_commit_sha
             if ref in released:
@@ -1286,11 +1304,12 @@ def _aggregate_outcomes(parts: list[tuple[str, str, dict[str, Any]]]) -> dict[st
             continue
         sources.append(source)
         for key in ("outcomes", "convoys", "insights", "interventions"):
-            result[key].extend(
-                {**row, "workspace_slug": slug}
-                for row in _list(source.get(key))
-                if isinstance(row, dict)
-            )
+            for row in _list(source.get(key)):
+                if isinstance(row, dict):
+                    copied = {**row, "workspace_slug": slug}
+                    if key == "outcomes":
+                        copied.pop("merged_ts_source", None)
+                    result[key].append(copied)
     result["workspaces"] = workspaces
     pr_coverage = [workspace["pr_feed_available"] for workspace in workspaces]
     result["pr_feed_available"] = (
@@ -1642,6 +1661,129 @@ def _extract_disk(tel: dict[str, Any]) -> tuple[float | None, float | None, bool
     free = [v for d in mounts if (v := _num(d.get("free_gb"))) is not None]
     pressure = bool(tel.get("disk_pressure")) or any(bool(d.get("low_disk")) for d in mounts)
     return (max(used) if used else None, min(free) if free else None, pressure)
+
+
+def _sample_count(value: Any) -> int | None:
+    return value if type(value) is int and 0 <= value < 2**63 else None
+
+
+def _workspace_capacity(payload: dict[str, Any], summary: FleetWorkspaceSummary) -> dict[str, Any]:
+    beads = _dict(payload.get("beads"))
+    drain = _dict(payload.get("drain"))
+    telem = _dict(payload.get("telemetry"))
+    history = _list(telem.get("history"))
+    latest = _dict(history[-1]) if history else {}
+    drain_available = drain.get("available") is not False
+    configured = _sample_count(drain.get("workers_configured")) if drain_available else None
+    counts = {
+        key: _sample_count(telem.get(key))
+        if latest.get(key) is None
+        else _sample_count(latest[key])
+        for key in ("workers_busy", "workers_throttled", "workers_idle", "shepherd_active")
+    }
+    if not drain_available:
+        counts = dict.fromkeys(counts)
+    elif summary.stale or summary.status == "stopped":
+        counts = dict.fromkeys(counts, 0 if summary.status == "stopped" else None)
+    elif summary.status in ("running", "paused"):
+        workers = drain.get("active_workers")
+        if isinstance(workers, list):
+            states = [_str(w.get("state")) for w in workers if isinstance(w, dict)]
+            throttled = sum(state in {"mem_throttled", "throttled"} for state in states)
+            busy = sum(state not in _IDLE_WORKER_STATES for state in states) - throttled
+            if configured is not None and busy + throttled <= configured:
+                for name, count in zip(
+                    ("workers_busy", "workers_throttled", "workers_idle"),
+                    (busy, throttled, configured - busy - throttled),
+                    strict=True,
+                ):
+                    if counts[name] is None:
+                        counts[name] = count
+        if counts["shepherd_active"] is None:
+            shepherds = drain.get("active_shepherd_prs")
+            if isinstance(shepherds, list):
+                counts["shepherd_active"] = sum(isinstance(pr, dict) for pr in shepherds)
+    ready = None
+    if beads.get("available") is not False:
+        ready = _sample_count(latest.get("ready_backlog"))
+        if ready is None:
+            ready = _sample_count(beads.get("ready"))
+    return {
+        **counts,
+        "workspace_slug": summary.slug,
+        "workers_configured": configured,
+        "ready_backlog": ready,
+        "mem_pct": summary.mem_pct,
+        "disk_pct": summary.disk_used_pct,
+    }
+
+
+_CAPACITY_QUEUES = {
+    "ready_backlog": "ready_backlog",
+    "auto_polishing": "draft_hold_auto",
+    "exhausted_or_blocked": "draft_hold_exhausted",
+    "human_review": "human_queue_depth",
+}
+
+
+def _convoy_progress_rank(row: Row) -> tuple[int, int, bool]:
+    shipped, total = convoy_progress(row)
+    # Keep progress and scope together. Break ties by scope, then by ETA availability.
+    return (
+        shipped if shipped is not None else -1,
+        total if total is not None else -1,
+        convoy_eta(row) is not None,
+    )
+
+
+def _warehouse_details(
+    parts: list[tuple[str, str, dict[str, Any]]],
+    data: dict[str, Any],
+    repos: dict[str, str],
+    capacity: dict[str, dict[str, Any]],
+) -> FleetSample:
+    outcomes: list[Row] = []
+    reports: dict[tuple[str, str], list[Row]] = defaultdict(list)
+    for slug, status, source in parts:
+        if status != "available":
+            continue
+        if repo := _str(source.get("repo_slug")):
+            repos[slug] = repo
+        if slug in capacity:
+            for raw in _list(source.get("queue_aging")):
+                queue = _dict(raw)
+                name = _CAPACITY_QUEUES.get(_str(queue.get("queue")))
+                # The queue rollup can contain a default zero during a Beads outage.
+                if name == "ready_backlog" and capacity[slug].get(name) is None:
+                    continue
+                if name is not None and (depth := _sample_count(queue.get("depth"))) is not None:
+                    capacity[slug][name] = depth
+    for row in data["outcomes"]:
+        workspace_repo = repos.get(row["workspace_slug"], "")
+        pr = _pr_ref(row, workspace_repo)
+        repo = (_str(row.get("repo_slug")) or (pr[0] if pr else workspace_repo)).lower()
+        outcome_id = _str(row.get("outcome_id")) or _str(row.get("bead_id"))
+        if repo and outcome_id:
+            # Bead identifiers in the workspace feed can repeat across repositories.
+            outcomes.append({**row, "repo_slug": repo, "outcome_id": f"{repo}:{outcome_id}"})
+    for row in data["convoys"]:
+        repo = (_str(row.get("repo_slug")) or repos.get(row["workspace_slug"], "")).lower()
+        if repo and (convoy_id := _str(row.get("convoy_id"))):
+            reports[repo, convoy_id].append(row)
+    now = dt.datetime.now(dt.UTC)
+    convoys = []
+    for (repo, _), rows in reports.items():
+        convoy = {**max(rows, key=_convoy_progress_rank), "repo_slug": repo}
+        # Explicit completion and the best progress observation can come from different feeds.
+        completion = max(
+            (at for row in rows if (at := convoy_completion(row, now)) is not None),
+            default=None,
+        )
+        convoy.pop("completed_ts", None)
+        convoy.pop("closed_ts", None)
+        convoy["actual_completion_utc"] = completion
+        convoys.append(convoy)
+    return FleetSample(tuple(capacity.values()), tuple(outcomes), tuple(convoys))
 
 
 def _worker_previews(workers: Sequence[dict[str, Any]], scrub: _Scrub | None):
@@ -2159,6 +2301,7 @@ class _RequestDeadline:
 
     def cancel(self) -> None:
         with self._lock:
+            self.expires_at = min(self.expires_at, time.monotonic())
             if self._socket is not None:
                 with suppress(OSError):
                     self._socket.shutdown(socket.SHUT_RDWR)
@@ -2170,7 +2313,7 @@ class _RequestDeadline:
                 self._socket = None
 
 
-class _SnapshotRequest(urllib.request.Request):
+class _DeadlineRequest(urllib.request.Request):
     def __init__(self, url: str, deadline: _RequestDeadline) -> None:
         super().__init__(url, headers={"Accept": "application/json"})
         self.deadline = deadline
@@ -2192,7 +2335,7 @@ class _DeadlineHandler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
         req: urllib.request.Request,
         **http_conn_args: Any,
     ) -> http.client.HTTPResponse:
-        if not isinstance(req, _SnapshotRequest):
+        if not isinstance(req, _DeadlineRequest):
             return super().do_open(http_class, req, **http_conn_args)
 
         deadline = req.deadline
@@ -2218,6 +2361,14 @@ def _origin(url: str) -> tuple[str, str]:
     return (parts.scheme.lower(), parts.netloc.lower())
 
 
+class _WorkspacePolls:
+    def __init__(self, max_workers: int) -> None:
+        self.max_workers = max_workers
+        self.executor = ThreadPoolExecutor(max_workers=max_workers)
+        self.active: dict[tuple[str, str], Future[Any]] = {}
+        self.lock = threading.Lock()
+
+
 class FleetAggregator:
     def __init__(
         self,
@@ -2234,6 +2385,10 @@ class FleetAggregator:
         github_collector: FleetGitHubCollector | None = None,
         runson_rates: Mapping[str, float] | None = None,
         human_hourly_rate_usd: float = DEFAULT_HUMAN_HOURLY_RATE_USD,
+        warehouse_discovery: Callable[
+            [Callable[..., BytesIO]], tuple[tuple[FleetTarget, ...], str, str]
+        ]
+        | None = None,
     ) -> None:
         self._host_sampler = host_sampler
         self.github_collector = github_collector
@@ -2245,14 +2400,13 @@ class FleetAggregator:
                 raise ValueError("RunsOn rates must be finite and nonnegative")
             self._runson_rates[label] = valid_rate
         self._targets_provider = targets_provider
+        self._warehouse_discovery = warehouse_discovery
         self._coder_url = coder_url
         self._token_provider = token_provider
         self._ttl = cache_ttl_s
         self._timeout = request_timeout_s
-        self._max_workers = max(1, max_workers)
-        self._pool = ThreadPoolExecutor(max_workers=self._max_workers)
-        self._polls: dict[tuple[str, str], Future[Any]] = {}
-        self._pool_lock = threading.Lock()
+        self._http_polls = _WorkspacePolls(max(1, max_workers))
+        self._warehouse_polls = _WorkspacePolls(max(1, max_workers))
         self._opener = (
             opener or urllib.request.build_opener(_DeadlineHandler(), _NoRedirectHandler()).open
         )
@@ -2346,19 +2500,19 @@ class FleetAggregator:
             checked_utc=utc_now(),
         )
         summary = self._scrub_text_fields(summary, token)
-        return dataclasses.replace(summary, error=summary.error[:240]), (), None
+        return dataclasses.replace(summary, error=summary.error[:240]), (), None, None
 
     def poll_target(
         self, target: FleetTarget, token: str
     ) -> tuple[FleetWorkspaceSummary, tuple[FleetBlockerAlert, ...]]:
-        summary, alerts, _analytics = self._poll_targets((target,), token)[0]
+        summary, alerts, _, _ = self._poll_targets((target,), token)[0]
         return summary, alerts
 
     def _read_workspace(
         self, target: FleetTarget, token: str, deadline: _RequestDeadline, path: str
     ) -> dict[str, Any]:
         url = target.api_base_url.rstrip("/") + path
-        req = _SnapshotRequest(url, deadline)
+        req = _DeadlineRequest(url, deadline)
         if token and self._coder_url and _origin(url) == _origin(self._coder_url):
             req.add_unredirected_header("Coder-Session-Token", token)
         if time.monotonic() >= deadline.expires_at:
@@ -2386,7 +2540,12 @@ class FleetAggregator:
         return payload
 
     def _fetch_target(
-        self, target: FleetTarget, token: str, deadline: _RequestDeadline
+        self,
+        target: FleetTarget,
+        token: str,
+        deadline: _RequestDeadline,
+        *,
+        sample_capacity: bool = False,
     ) -> _PollResult:
         try:
             payload = self._read_workspace(target, token, deadline, "/api/snapshot")
@@ -2397,10 +2556,12 @@ class FleetAggregator:
             summary, alerts, analytics = _parse_snapshot_full(
                 target, payload, checked_utc=utc_now(), scrub=scrub
             )
+            summary = self._scrub_text_fields(summary, token)
             return (
-                self._scrub_text_fields(summary, token),
+                summary,
                 tuple(self._scrub_text_fields(a, token) for a in alerts),
                 self._scrub_analytics(analytics, token),
+                _workspace_capacity(payload, summary) if sample_capacity else None,
             )
         except Exception as exc:  # noqa: BLE001 - isolate every per-target failure
             if isinstance(exc, urllib.error.HTTPError):
@@ -2421,6 +2582,7 @@ class FleetAggregator:
 
     def _poll_targets(self, targets: Sequence[FleetTarget], token: str) -> list[_PollResult]:
         return self._schedule_polls(
+            self._http_polls,
             targets,
             token,
             "snapshot",
@@ -2430,11 +2592,15 @@ class FleetAggregator:
 
     def _schedule_polls[T](
         self,
+        polls: _WorkspacePolls,
         targets: Sequence[FleetTarget],
         token: str,
         resource: str,
         fetch: Callable[[FleetTarget, str, _RequestDeadline], T],
         inactive: Callable[[FleetTarget, str, str], T],
+        *,
+        shutdown_event: threading.Event | None = None,
+        preserve_discovered_status: bool = False,
     ) -> list[T]:
         results: list[T] = []
         pending: deque[FleetTarget] = deque()
@@ -2442,44 +2608,66 @@ class FleetAggregator:
             if target.status == "running":
                 pending.append(target)
             else:
-                results.append(inactive(target, "stopped", ""))
+                status = target.status if preserve_discovered_status else "stopped"
+                results.append(inactive(target, status, ""))
 
         active: dict[Future[T], tuple[FleetTarget, _RequestDeadline]] = {}
         while pending or active:
-            with self._pool_lock:
-                self._polls = {slug: f for slug, f in self._polls.items() if not f.done()}
+            if shutdown_event is not None and shutdown_event.is_set():
+                for _, deadline in active.values():
+                    deadline.cancel()
+                return []
+            with polls.lock:
+                polls.active = {
+                    key: future for key, future in polls.active.items() if not future.done()
+                }
                 # A fetch holds its slot and slug until it exits, even after timeout.
                 while pending:
                     target = pending[0]
                     key = (resource, target.slug)
-                    if key in self._polls:
+                    if key in polls.active:
                         results.append(
                             inactive(
                                 target, "unavailable", f"previous {resource} poll is still active"
                             )
                         )
-                    elif len(self._polls) < self._max_workers:
+                    elif len(polls.active) < polls.max_workers:
                         deadline = _RequestDeadline(self._timeout)
-                        future = self._pool.submit(fetch, target, token, deadline)
-                        self._polls[key] = future
+                        future = polls.executor.submit(fetch, target, token, deadline)
+                        polls.active[key] = future
                         active[future] = (target, deadline)
                     else:
                         break
                     pending.popleft()
-                occupied = set(self._polls.values())
+                occupied = set(polls.active.values())
 
+            timeout = min(
+                (
+                    max(0.0, deadline.expires_at - time.monotonic())
+                    for _, deadline in active.values()
+                ),
+                default=self._timeout,
+            )
+            # An idle poller still respects the original slot wait deadline.
             if not active:
-                if (
-                    not pending
-                    or not wait(occupied, timeout=self._timeout, return_when=FIRST_COMPLETED).done
-                ):
+                if not pending:
+                    break
+                slot_deadline = time.monotonic() + timeout
+                while occupied:
+                    remaining = max(0.0, slot_deadline - time.monotonic())
+                    interval = remaining if shutdown_event is None else min(remaining, 0.1)
+                    if wait(occupied, timeout=interval, return_when=FIRST_COMPLETED).done:
+                        break
+                    if shutdown_event is not None and shutdown_event.is_set():
+                        return []
+                    if time.monotonic() >= slot_deadline:
+                        break
+                if all(not future.done() for future in occupied):
                     break
                 continue
-
-            next_deadline = min(deadline.expires_at for _, deadline in active.values())
             wait(
                 active.keys() | occupied,
-                timeout=max(0.0, next_deadline - time.monotonic()),
+                timeout=timeout if shutdown_event is None else min(timeout, 0.1),
                 return_when=FIRST_COMPLETED,
             )
             now = time.monotonic()
@@ -2566,6 +2754,108 @@ class FleetAggregator:
         finally:
             deadline.close()
 
+    def _read_warehouse_discovery(
+        self, request: urllib.request.Request, deadline: _RequestDeadline, timeout: float
+    ) -> BytesIO:
+        req = _DeadlineRequest(request.full_url, deadline)
+        for name, value in request.header_items():
+            req.add_unredirected_header(name, value)
+        try:
+            with self._opener(req, timeout=timeout) as response:
+                return BytesIO(response.read(_MAX_DISCOVERY_BYTES + 1))
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            raise
+        finally:
+            deadline.close()
+
+    def _open_warehouse_discovery(
+        self, request: urllib.request.Request, *, timeout: float, shutdown_event: threading.Event
+    ) -> BytesIO:
+        if shutdown_event.is_set():
+            raise TimeoutError("Fleet sampler is stopping")
+        polls = self._warehouse_polls
+        with polls.lock:
+            if sum(not future.done() for future in polls.active.values()) >= polls.max_workers:
+                raise TimeoutError("Fleet warehouse poll workers are busy")
+            key = ("discovery", "")
+            if (previous := polls.active.get(key)) is not None and not previous.done():
+                raise TimeoutError("previous discovery poll is still active")
+            deadline = _RequestDeadline(timeout)
+            future = polls.executor.submit(
+                self._read_warehouse_discovery, request, deadline, timeout
+            )
+            polls.active[key] = future
+        # A socket read timeout restarts with each chunk. Enforce the whole request's deadline.
+        while not shutdown_event.is_set():
+            remaining = deadline.expires_at - time.monotonic()
+            if remaining <= 0:
+                break
+            if wait((future,), timeout=min(remaining, 0.1)).done:
+                return future.result()
+        deadline.cancel()
+        raise TimeoutError(_DEADLINE_MESSAGE)
+
+    def sample_warehouse(self, shutdown_event: threading.Event) -> FleetSample:
+        """Read workspace feeds on the Fleet sampler's thread, independent of HTTP caches."""
+        token = self._token()
+        if self._warehouse_discovery is None:
+            targets, _, _ = self._targets_provider()
+        else:
+            targets, _, _ = self._warehouse_discovery(
+                partial(self._open_warehouse_discovery, shutdown_event=shutdown_event)
+            )
+        if shutdown_event.is_set():
+            return FleetSample()
+        snapshots = self._schedule_polls(
+            self._warehouse_polls,
+            targets,
+            token,
+            "warehouse snapshot",
+            partial(self._fetch_target, sample_capacity=True),
+            lambda target, status, error: self._inactive_result(target, status, token, error=error),
+            shutdown_event=shutdown_event,
+            preserve_discovered_status=True,
+        )
+        capacity = {}
+        repos = {}
+        for summary, _, _, row in snapshots:
+            if row is None:
+                row = {"workspace_slug": summary.slug, "workers_busy": None}
+                if summary.status == "stopped":
+                    row.update(
+                        workers_busy=0, workers_throttled=0, workers_idle=0, shepherd_active=0
+                    )
+            capacity[summary.slug] = row
+            repos[summary.slug] = summary.repo_slug.lower()
+        if shutdown_event.is_set():
+            return FleetSample()
+        parts = self._schedule_polls(
+            self._warehouse_polls,
+            targets,
+            token,
+            "warehouse outcomes",
+            self._fetch_outcomes,
+            lambda target, status, error: (self._scrub(target.slug, token), status, {}),
+            shutdown_event=shutdown_event,
+        )
+        if shutdown_event.is_set():
+            return FleetSample()
+        data = self._outcomes_with_phase2(parts, repos)
+
+        def scrub(value: str) -> str:
+            return scrub_text(self._scrub(value, token))
+
+        data["outcomes"] = [
+            {**scrub_outcomes(row, scrub=scrub), "merged_ts_source": row.get("merged_ts_source")}
+            for row in data["outcomes"]
+        ]
+        data["convoys"] = scrub_outcomes(data["convoys"], scrub=scrub)
+        return _warehouse_details(parts, data, repos, capacity)
+
+    def close_warehouse_polls(self) -> None:
+        self._warehouse_polls.executor.shutdown(wait=False, cancel_futures=True)
+
     def get_outcomes(self) -> dict[str, Any]:
         """Poll Outcomes on demand, independently of the overview and its SSE cache."""
         with self._outcomes_lock:
@@ -2576,23 +2866,21 @@ class FleetAggregator:
             try:
                 targets, _, discovery_error = self._targets_provider()
                 parts = self._schedule_polls(
+                    self._http_polls,
                     targets,
                     token,
                     "outcomes",
                     self._fetch_outcomes,
                     lambda target, status, error: (self._scrub(target.slug, token), status, {}),
                 )
-                data = _aggregate_outcomes(parts)
                 target_repos = {
                     self._scrub(target.slug, token): target.repo_slug.lower()
                     for target in targets
                     if target.repo_slug
                 }
-                try:
-                    self._enrich_outcomes(parts, data, target_repos)
-                except (TypeError, ValueError, OverflowError, KeyError, RecursionError):
-                    data = _aggregate_outcomes(parts)
-                    data["phase2_error"] = "Phase 2 evidence could not be evaluated"
+                data = self._outcomes_with_phase2(parts, target_repos)
+                for row in data["outcomes"]:
+                    row.pop("merged_ts_source", None)
                 if discovery_error:
                     data["discovery_error"] = "Workspace discovery is incomplete"
             except Exception:
@@ -2600,6 +2888,19 @@ class FleetAggregator:
                 data["error"] = "Fleet outcomes collection failed"
             self._cached_outcomes = (time.monotonic(), data)
             return data
+
+    def _outcomes_with_phase2(
+        self,
+        parts: list[tuple[str, str, dict[str, Any]]],
+        target_repos: dict[str, str],
+    ) -> dict[str, Any]:
+        data = _aggregate_outcomes(parts)
+        try:
+            self._enrich_outcomes(parts, data, target_repos)
+        except (TypeError, ValueError, OverflowError, KeyError, RecursionError):
+            data = _aggregate_outcomes(parts)
+            data["phase2_error"] = "Phase 2 evidence could not be evaluated"
+        return data
 
     def _enrich_outcomes(
         self,
