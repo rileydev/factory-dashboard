@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import signal
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -101,6 +102,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--github-token-file",
         help="Private read-only GitHub token file (env FACTORY_DASHBOARD_GITHUB_TOKEN_FILE).",
+    )
+    p.add_argument(
+        "--outcomes-db",
+        help="Fleet SQLite warehouse path (env FACTORY_DASHBOARD_OUTCOMES_DB).",
     )
     p.add_argument(
         "--human-hourly-rate",
@@ -498,6 +503,7 @@ def resolve_config(
     github_token_file = _pick(
         args.github_token_file, env, "FACTORY_DASHBOARD_GITHUB_TOKEN_FILE", None
     )
+    outcomes_db = _pick(args.outcomes_db, env, "FACTORY_DASHBOARD_OUTCOMES_DB", None)
     fleet_targets = _pick(args.fleet_targets, env, "FACTORY_DASHBOARD_FLEET_TARGETS", None)
     config = replace(
         base,
@@ -526,6 +532,7 @@ def resolve_config(
         human_hourly_rate_usd=human_rate,
         host_monthly_cost_usd=host_cost,
         github_token_file=Path(github_token_file) if github_token_file else None,
+        outcomes_db_path=Path(outcomes_db) if fleet and outcomes_db else None,
         fleet_mode=fleet,
         coder_url=coder_url,
         coder_token_file=Path(coder_token_file) if coder_token_file else None,
@@ -712,6 +719,8 @@ def render_fleet_systemd_unit(
         argv += ["--coder-token-file", str(Path(config.coder_token_file).absolute())]
     if config.github_token_file is not None:
         argv += ["--github-token-file", str(config.github_token_file.absolute())]
+    if config.outcomes_db_path is not None:
+        argv += ["--outcomes-db", str(config.outcomes_db_path.absolute())]
     if config.repo_slug:
         argv += ["--repo-slug", config.repo_slug]
     if cost_overrides is None:
@@ -873,7 +882,7 @@ def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = N
     if config.fleet_mode:
         try:
             fleet_app = build_fleet_app(config, settings)
-        except GitHubCollectionError as exc:
+        except (GitHubCollectionError, OSError, sqlite3.Error, ValueError) as exc:
             parser.error(str(exc))
         server = create_fleet_server(config, app=fleet_app)
     else:

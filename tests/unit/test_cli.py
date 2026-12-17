@@ -1263,3 +1263,61 @@ def test_workspace_cli_app_exposes_drain_phase2_evidence(
     else:
         assert "litellm_spend" not in evidence
         assert aggregate["economics"]["litellm_reconciliation_ok"] is None
+
+
+def test_fleet_outcomes_db_config_flag_env_and_unit_round_trip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    db = Path("fleet outcomes.sqlite3")
+    env = {"FACTORY_DASHBOARD_OUTCOMES_DB": str(db)}
+    assert cli.resolve_config(_args("--fleet"), {}).outcomes_db_path is None
+    assert cli.resolve_config(_args("--repo-slug", "owner/repo"), env).outcomes_db_path is None
+    config = cli.resolve_config(_args("--fleet"), env)
+    assert config.outcomes_db_path == db
+    assert cli.resolve_config(
+        _args("--fleet", "--outcomes-db", "/override/db"), env
+    ).outcomes_db_path == Path("/override/db")
+    assert cli.main(["--fleet", "--dry-run"], env=env) == 0
+    assert json.loads(capsys.readouterr().out)["config"]["outcomes_db_path"] == str(db)
+    assert not db.exists()
+
+    unit = cli.render_fleet_systemd_unit(config, python_executable="/python")
+    command = next(
+        line.removeprefix("ExecStart=")
+        for line in unit.splitlines()
+        if line.startswith("ExecStart=")
+    )
+    restored = cli.resolve_config(_args(*shlex.split(command)[3:]), {})
+    assert restored.outcomes_db_path == db.absolute()
+
+
+def test_fleet_outcomes_db_is_passed_to_the_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "fleet.db"
+    server = FakeServer()
+
+    def make(config: DashboardConfig, *, app: cli.FleetApp) -> FakeServer:
+        assert config.outcomes_db_path == db
+        assert app.outcome_store is not None and app.outcome_store.path == db
+        assert app.capacity_sampler is not None
+        return server
+
+    monkeypatch.setattr(cli, "create_fleet_server", make)
+    monkeypatch.setattr(
+        cli.signal, "signal", lambda sig, handler: server.handlers.__setitem__(sig, handler)
+    )
+    assert cli.main(["--fleet", "--outcomes-db", str(db)], env={}) == 0
+    assert db.exists() and server.closed
+
+
+def test_fleet_outcomes_db_startup_reports_unsafe_path(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = tmp_path / "warehouse.sqlite3"
+    db.symlink_to(tmp_path / "target")
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--fleet", "--outcomes-db", str(db)], env={})
+    assert exc.value.code == 2
+    assert "unsafe Fleet outcomes database" in capsys.readouterr().err

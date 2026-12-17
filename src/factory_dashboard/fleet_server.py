@@ -13,6 +13,7 @@ import stat
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import suppress
+from functools import partial
 from http import HTTPStatus
 from http.client import HTTPConnection, HTTPResponse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -32,6 +33,7 @@ from factory_dashboard.fleet_proxy import (
     parse_fleet_proxy_path,
     strip_upstream_headers,
 )
+from factory_dashboard.fleet_store import CapacitySampler, FleetOutcomeStore
 from factory_dashboard.log_stream import SSE_KEEPALIVE, format_sse_event
 from factory_dashboard.models import (
     FLEET_SCHEMA_VERSION,
@@ -241,7 +243,8 @@ class FleetApp:
             host_sampler = HostTelemetrySampler()
         self.host_sampler = host_sampler if host_telemetry else None
         self.policy = build_security_policy(config)
-        self.discovery = FleetDiscoveryService(
+        discovery = partial(
+            FleetDiscoveryService,
             coder_url=config.coder_url,
             token_file=config.coder_token_file,
             query=config.coder_workspace_query,
@@ -250,6 +253,7 @@ class FleetApp:
             cache_ttl_s=config.fleet_cache_ttl_s,
             timeout_s=config.fleet_request_timeout_s,
         )
+        self.discovery = discovery()
         self.aggregator = FleetAggregator(
             self.discovery.get_targets,
             coder_url=config.coder_url,
@@ -258,6 +262,7 @@ class FleetApp:
             request_timeout_s=config.fleet_request_timeout_s,
             max_workers=config.fleet_max_workers,
             host_sampler=self.host_sampler.sample if self.host_sampler is not None else None,
+            warehouse_discovery=lambda opener: discovery(opener=opener).get_targets(),
         )
         self._log_stream = threading.local()
         opener = build_opener(
@@ -276,6 +281,16 @@ class FleetApp:
         self.shutdown_event = threading.Event()
         self._sse_lock = threading.Lock()
         self._sse_connections: set[socket.socket] = set()
+        self.outcome_store = (
+            FleetOutcomeStore(config.outcomes_db_path) if config.outcomes_db_path else None
+        )
+        self.capacity_sampler = (
+            CapacitySampler(
+                self.outcome_store, self.aggregator.sample_warehouse, self.shutdown_event
+            )
+            if self.outcome_store is not None
+            else None
+        )
 
     def _register_stream(self, connection: socket.socket) -> bool:
         with self._sse_lock:
@@ -366,9 +381,26 @@ class FleetDashboardServer(ThreadingHTTPServer):
         self.app = app
         super().__init__((config.host, config.port), _FleetHandler)
 
+    def serve_forever(self, poll_interval: float = 0.5) -> None:
+        sampler = self.app.capacity_sampler
+        if sampler is not None and not self.app.shutdown_event.is_set():
+            sampler.start()
+        try:
+            super().serve_forever(poll_interval)
+        finally:
+            self.app._stop_streams()
+            self._join_sampler()
+
     def shutdown(self) -> None:
         self.app._stop_streams()
         super().shutdown()
+        self._join_sampler()
+
+    def _join_sampler(self) -> None:
+        sampler = self.app.capacity_sampler
+        if sampler is not None and sampler.ident is not None:
+            sampler.join()
+            self.app.aggregator.close_warehouse_polls()
 
 
 class _FleetHandler(BaseHTTPRequestHandler):

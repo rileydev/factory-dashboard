@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import csv
+import datetime as dt
 import io
 import json
 import os
 import socket
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import replace
@@ -22,8 +24,15 @@ import pytest
 
 from factory_dashboard import __version__
 from factory_dashboard.fleet_aggregator import _aggregate_outcomes
+from factory_dashboard.fleet_github import (
+    FleetGitHubCollector,
+    GitHubActionRun,
+    GitHubPullRequest,
+    GitHubRepoSnapshot,
+)
 from factory_dashboard.fleet_proxy import FleetProxy
 from factory_dashboard.fleet_server import FleetApp, FleetDashboardServer, create_fleet_server
+from factory_dashboard.fleet_store import FleetOutcomeStore
 from factory_dashboard.log_stream import SSE_KEEPALIVE
 from factory_dashboard.models import (
     FLEET_SCHEMA_VERSION,
@@ -49,6 +58,9 @@ class _Upstream(ThreadingHTTPServer):
         self.calls: SimpleQueue[tuple[str, str | None, str | None]] = SimpleQueue()
         self.analytics: dict[str, object] = {}
         self.outcomes: dict[str, dict[str, object]] = {}
+        self.snapshots: dict[str, dict[str, object]] = {}
+        self.workspaces: list[dict[str, object]] = []
+        self.drip_discovery = False
         self.release = threading.Event()
         self.waiting = threading.Event()
         self.disconnected = threading.Event()
@@ -68,13 +80,34 @@ class _WorkspaceHandler(BaseHTTPRequestHandler):
         upstream = self.server
         parts = urlsplit(self.path)
         if parts.path == "/api/v2/workspaces":
-            self._json({"workspaces": []})
+            if not upstream.drip_discovery:
+                self._json({"workspaces": upstream.workspaces})
+                return
+            body = b'{"workspaces":[]}' + b" " * 48
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                for byte in body:
+                    self.wfile.write(bytes([byte]))
+                    upstream.waiting.set()
+                    if upstream.release.wait(0.04):
+                        break
+            except ConnectionError:
+                upstream.disconnected.set()
             return
         session = self.headers.get("Coder-Session-Token")
         credentials = f"{os.environ['CODER_API_TOKEN']} {session or ''} {_LITELLM_KEY}"
         upstream.calls.put((self.path, session, self.headers.get("Last-Event-ID")))
         if parts.path in upstream.outcomes:
             self._json(upstream.outcomes[parts.path])
+        elif parts.path in upstream.snapshots:
+            self._json(upstream.snapshots[parts.path])
+        elif parts.path == "/slow/api/snapshot":
+            upstream.waiting.set()
+            with suppress(OSError):
+                if self.connection.recv(1) == b"":
+                    upstream.disconnected.set()
         elif parts.path == "/offline/api/snapshot":
             self._json({"detail": credentials}, status=503)
         elif parts.path == "/alpha/api/snapshot":
@@ -1118,3 +1151,379 @@ def test_fleet_outcomes_read_only_and_host_guard(fleet: FleetDashboardServer, pa
 def test_fleet_outcomes_csv_rejects_invalid_view(fleet: FleetDashboardServer, query: str) -> None:
     response, body = _request(fleet, f"/api/fleet/outcomes.csv?{query}")
     assert response.status == 400 and json.loads(body)["type"] == "invalid_view"
+
+
+def test_fleet_warehouse_collects_real_feeds_and_survives_workspace_stop(
+    config: DashboardConfig, upstream: _Upstream, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    configured = replace(config, outcomes_db_path=tmp_path / "outcomes.sqlite3")
+    now = dt.datetime.now(dt.UTC)
+    repo = "owner/project"
+    upstream.snapshots["/alpha/api/snapshot"] = {
+        "drain": {
+            "state": "running",
+            "available": True,
+            "workers_configured": 5,
+            "active_workers": [{"state": "building"}, {"state": "throttled"}, {"state": "idle"}],
+            "active_shepherd_prs": [{"pr_number": 7}],
+            "repo_slug": repo,
+        },
+        "beads": {"ready": 9},
+        "telemetry": {
+            "mem_pct": 63.5,
+            "workspace_disk_path": "/workspace",
+            "disks": [{"mount": "/workspace", "used_pct": 42}],
+        },
+    }
+    outcomes = OutcomesSnapshot().to_dict()
+    outcomes["queue_aging"] = [
+        {"queue": "ready_backlog", "depth": 8},
+        {"queue": "human_review", "depth": 4},
+        {"queue": "auto_polishing", "depth": 2},
+        {"queue": "exhausted_or_blocked", "depth": 1},
+    ]
+    outcomes["outcomes"] = [
+        {
+            "bead_id": _CODER_TOKEN,
+            "convoy_id": "wave",
+            "merged_ts": (now - dt.timedelta(days=31)).isoformat(),
+        }
+    ]
+    outcomes["convoys"] = [
+        {
+            "convoy_id": "wave",
+            "planned_original": 4,
+            "shipped": 1,
+            "eta_utc": (now + dt.timedelta(days=3)).isoformat(),
+        }
+    ]
+    upstream.outcomes["/alpha/api/outcomes"] = outcomes
+
+    first = create_fleet_server(configured)
+    store = first.app.outcome_store
+    assert store is not None and first.app.capacity_sampler is not None
+    recorded = threading.Event()
+    original = store.record_sample
+
+    def record(*args, **kwargs) -> None:  # type: ignore[no-untyped-def]
+        original(*args, **kwargs)
+        recorded.set()
+
+    monkeypatch.setattr(store, "record_sample", record)
+    with _running(first):
+        assert recorded.wait(timeout=2)
+        rows = store.capacity_samples(workspace_slug="alpha")
+        assert len(rows) == 1
+        expected = {
+            "workers_configured": 5,
+            "workers_busy": 1,
+            "workers_throttled": 1,
+            "workers_idle": 3,
+            "shepherd_active": 1,
+            "ready_backlog": 8,
+            "human_queue_depth": 4,
+            "draft_hold_auto": 2,
+            "draft_hold_exhausted": 1,
+            "mem_pct": 63.5,
+            "disk_pct": 42,
+        }
+        assert {key: rows[0][key] for key in expected} == expected
+        assert store.capacity_samples(workspace_slug="offline")[0]["workers_busy"] is None
+        cohort = store.matured_cohort(30, repo_slug=repo)
+        assert len(cohort) == 1
+        assert _CODER_TOKEN not in json.dumps(cohort)
+        (forecast,) = store.forecast_snapshots(repo, "wave")
+        assert forecast["predicted_completion_utc"]
+        assert forecast["forecast_at_25pct_utc"] == forecast["predicted_completion_utc"]
+        response, _ = _request(first, "/api/fleet/outcomes")
+        assert response.status == 200
+        _assert_problem(
+            *_request(first, "/api/fleet/outcomes", method="POST"), 405, "method_not_allowed"
+        )
+        assert store.capacity_samples(workspace_slug="alpha") == rows
+    assert not first.app.capacity_sampler.is_alive()
+
+    assert configured.fleet_targets_file is not None
+    configured.fleet_targets_file.write_text(
+        json.dumps([{"slug": "alpha", "status": "stopped", "api_base_url": upstream.url}]),
+        encoding="utf-8",
+    )
+    second = create_fleet_server(configured)
+    reopened = second.app.outcome_store
+    assert reopened is not None
+    recorded.clear()
+    original = reopened.record_sample
+    monkeypatch.setattr(reopened, "record_sample", record)
+    with _running(second):
+        assert recorded.wait(timeout=2)
+        rows = reopened.capacity_samples(workspace_slug="alpha")
+        assert [row["workers_busy"] for row in rows] == [1, 0]
+        assert rows[-1]["mem_pct"] is None
+        assert len(reopened.matured_cohort(30, repo_slug=repo)) == 1
+        assert len(reopened.forecast_snapshots(repo, "wave")) == 1
+
+
+def test_fleet_sampler_does_not_block_http_and_shutdown_cancels_inflight_poll(
+    config: DashboardConfig, upstream: _Upstream, tmp_path: Path
+) -> None:
+    targets = tmp_path / "slow.json"
+    targets.write_text(
+        json.dumps([{"slug": "slow", "api_base_url": f"{upstream.url}/slow"}]), encoding="utf-8"
+    )
+    settings = replace(
+        config,
+        fleet_targets_file=targets,
+        fleet_max_workers=1,
+        fleet_request_timeout_s=20,
+        outcomes_db_path=tmp_path / "outcomes.sqlite3",
+    )
+    server = create_fleet_server(settings)
+    sampler = server.app.capacity_sampler
+    assert sampler is not None
+    with _running(server):
+        assert upstream.waiting.wait(timeout=2)
+        assert sampler.is_alive()
+        upstream.snapshots["/slow/api/snapshot"] = {
+            "drain": {"state": "running", "available": True}
+        }
+        response, body = _request(server, _OVERVIEW)
+        assert response.status == 200
+        assert [(row["slug"], row["status"]) for row in json.loads(body)["workspaces"]] == [
+            ("slow", "running")
+        ]
+        assert not upstream.disconnected.is_set()
+    assert upstream.disconnected.wait(timeout=2)
+    assert not sampler.is_alive()
+    assert settings.outcomes_db_path is not None
+    assert FleetOutcomeStore(settings.outcomes_db_path).capacity_samples() == []
+
+
+def test_fleet_shutdown_cancels_dripping_coder_discovery(
+    config: DashboardConfig, upstream: _Upstream, tmp_path: Path
+) -> None:
+    upstream.drip_discovery = True
+    settings = replace(
+        config, outcomes_db_path=tmp_path / "outcomes.sqlite3", fleet_request_timeout_s=20
+    )
+    server = create_fleet_server(settings)
+    sampler = server.app.capacity_sampler
+    assert sampler is not None
+    with _running(server):
+        assert upstream.waiting.wait(timeout=2)
+        started = time.monotonic()
+    assert time.monotonic() - started < 1.2
+    assert not sampler.is_alive()
+    assert upstream.disconnected.wait(timeout=2)
+    assert server.app.outcome_store is not None
+    assert server.app.outcome_store.capacity_samples() == []
+
+
+def test_warehouse_discovery_deadline_keeps_static_targets(
+    config: DashboardConfig, upstream: _Upstream, tmp_path: Path
+) -> None:
+    upstream.drip_discovery = True
+    settings = replace(
+        config, outcomes_db_path=tmp_path / "outcomes.sqlite3", fleet_request_timeout_s=0.25
+    )
+    with create_fleet_server(settings) as server:
+        started = time.monotonic()
+        sample = server.app.aggregator.sample_warehouse(server.app.shutdown_event)
+        assert time.monotonic() - started < 1.2
+        server.app.aggregator.close_warehouse_polls()
+        assert {row["workspace_slug"] for row in sample.capacity} == {"alpha", "offline"}
+        assert upstream.disconnected.wait(timeout=2)
+
+
+def test_warehouse_keeps_unknown_discovery_activity_null(
+    config: DashboardConfig, upstream: _Upstream, tmp_path: Path
+) -> None:
+    upstream.workspaces = [
+        {"name": "unknown-build", "owner_name": "operator"},
+        {"name": "stopped-build", "owner_name": "operator", "latest_build": {"status": "stopped"}},
+    ]
+    settings = replace(
+        config, outcomes_db_path=tmp_path / "outcomes.sqlite3", fleet_targets_file=None
+    )
+    with create_fleet_server(settings) as server:
+        store = server.app.outcome_store
+        assert store is not None
+        sample = server.app.aggregator.sample_warehouse(server.app.shutdown_event)
+        server.app.aggregator.close_warehouse_polls()
+        store.record_sample(sample)
+        stopped, unknown = store.capacity_samples()
+        assert stopped["workspace_slug"] == "stopped-build"
+        assert unknown["workspace_slug"] == "unknown-build"
+        for key in ("workers_busy", "workers_throttled", "workers_idle", "shepherd_active"):
+            assert stopped[key] == 0
+            assert unknown[key] is None
+
+
+def test_warehouse_distinguishes_unavailable_collectors_from_observed_zeroes(
+    config: DashboardConfig, upstream: _Upstream, tmp_path: Path
+) -> None:
+    for slug, available in (("alpha", False), ("offline", True)):
+        upstream.snapshots[f"/{slug}/api/snapshot"] = {
+            "drain": {"available": available, "state": "idle", "workers_configured": 0},
+            "beads": {"available": available, "ready": 0},
+            "telemetry": {"history": [{"ready_backlog": 0, "workers_busy": 0}]},
+        }
+        outcomes = OutcomesSnapshot().to_dict()
+        outcomes["queue_aging"] = [{"queue": "ready_backlog", "depth": 0}]
+        upstream.outcomes[f"/{slug}/api/outcomes"] = outcomes
+    settings = replace(config, outcomes_db_path=tmp_path / "outcomes.sqlite3")
+    with create_fleet_server(settings) as server:
+        store = server.app.outcome_store
+        assert store is not None
+        store.record_sample(server.app.aggregator.sample_warehouse(server.app.shutdown_event))
+        server.app.aggregator.close_warehouse_polls()
+        unavailable, observed = store.capacity_samples()
+        assert unavailable["workspace_slug"] == "alpha"
+        assert observed["workspace_slug"] == "offline"
+        for metric in ("workers_configured", "workers_busy", "ready_backlog"):
+            assert unavailable[metric] is None
+            assert observed[metric] == 0
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_warehouse_reconciles_convoy_progress_and_completion_from_both_workspaces(
+    config: DashboardConfig, upstream: _Upstream, tmp_path: Path, explicit: bool
+) -> None:
+    day = dt.timedelta(days=1)
+    now = dt.datetime.now(dt.UTC)
+    repo = "owner/project"
+    convoy = {"repo_slug": repo, "convoy_id": "wave", "planned_original": 4}
+    for slug in ("alpha", "offline"):
+        outcomes = OutcomesSnapshot().to_dict()
+        report = {**convoy, "shipped": 1}
+        if slug == "offline":
+            report["eta_utc"] = (now + day).isoformat()
+        outcomes["convoys"] = [report]
+        upstream.outcomes[f"/{slug}/api/outcomes"] = outcomes
+    settings = replace(config, outcomes_db_path=tmp_path / "outcomes.sqlite3")
+    with create_fleet_server(settings) as server:
+        store = server.app.outcome_store
+        assert store is not None
+        store.upsert_convoy_forecasts([{**convoy, "shipped": 0}], now=now - 3 * day)
+        store.record_sample(
+            server.app.aggregator.sample_warehouse(server.app.shutdown_event), now=now - 2 * day
+        )
+        upstream.outcomes["/offline/api/outcomes"]["convoys"] = [{**convoy, "shipped": 4}]
+        if explicit:
+            upstream.outcomes["/alpha/api/outcomes"]["convoys"] = [
+                {**convoy, "shipped": 1, "closed_ts": (now - day).isoformat()}
+            ]
+        sample = server.app.aggregator.sample_warehouse(server.app.shutdown_event)
+        server.app.aggregator.close_warehouse_polls()
+        store.record_sample(sample, now=now)
+        history = store.forecast_snapshots(repo, "wave")
+        assert [row["shipped"] for row in history] == [0, 1, 4]
+        assert dt.datetime.fromisoformat(history[-1]["actual_completion_utc"]) == (
+            now - day if explicit else now
+        )
+        assert store.forecast_mape(repo, "wave") == pytest.approx(2.0 if explicit else 0.5)
+
+
+def test_warehouse_persists_phase2_outcomes_used_by_http(
+    config: DashboardConfig, upstream: _Upstream, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = dt.datetime.now(dt.UTC)
+    day = dt.timedelta(days=1)
+    repo = "owner/project"
+    merged = (now - 10 * day).isoformat()
+    released = (now - 8 * day).isoformat()
+    ci_label = "runs-on=123/runner=2cpu-linux-x64/image=ubuntu24-full-x64"
+    outcomes = OutcomesSnapshot().to_dict()
+    outcomes["repo_slug"] = repo
+    outcomes["outcomes"] = [
+        {"bead_id": "work", "pr_number": 7, "merged_ts": (now - 5 * day).isoformat()}
+    ]
+    upstream.outcomes["/alpha/api/outcomes"] = outcomes
+    pr = GitHubPullRequest(
+        number=7,
+        created_at=(now - 12 * day).isoformat(),
+        updated_at=merged,
+        closed_at=merged,
+        merged_at=merged,
+        head_ref_name="hta/gc/work",
+        head_sha="head",
+        merge_commit_sha="merge",
+        merged_by=None,
+        additions=1,
+        deletions=0,
+        changed_files=0,
+        data={},
+        timeline=(),
+        comments=(),
+        commits=(),
+        files=(),
+    )
+    job = {
+        "id": 1,
+        "status": "completed",
+        "conclusion": "success",
+        "runner_name": "runs-on--runner",
+        "labels": [ci_label],
+        "started_at": (now - 10 * day - dt.timedelta(minutes=1)).isoformat(),
+        "completed_at": merged,
+    }
+    snapshot = GitHubRepoSnapshot(
+        repo_slug=repo,
+        pull_requests=(pr,),
+        action_runs=(GitHubActionRun({"pull_requests": [{"number": 7}]}, (job,)),),
+        check_runs={},
+        releases=({"id": 1, "published_at": released, "commit_shas": ["merge"]},),
+        deployments=(),
+    )
+    token_file = tmp_path / "github-token"
+    token_file.touch(mode=0o600)
+    token_file.write_text("offline-test-token\n", encoding="utf-8")
+    collector = FleetGitHubCollector(token_file)
+    monkeypatch.setattr(collector, "get_snapshot", {repo: snapshot}.get)
+    settings = replace(config, outcomes_db_path=tmp_path / "outcomes.sqlite3")
+    server = create_fleet_server(settings)
+    server.app.aggregator.github_collector = collector
+    store = server.app.outcome_store
+    assert store is not None
+    recorded = threading.Event()
+    record_sample = store.record_sample
+
+    def record(*args, **kwargs) -> None:  # type: ignore[no-untyped-def]
+        record_sample(*args, **kwargs)
+        recorded.set()
+
+    monkeypatch.setattr(store, "record_sample", record)
+    with _running(server):
+        assert recorded.wait(timeout=2)
+        response, body = _request(server, "/api/fleet/outcomes")
+        assert response.status == 200
+        (http_row,) = json.loads(body)["outcomes"]
+        (stored,) = store.matured_cohort(7, now=now)
+        assert dt.datetime.fromisoformat(stored["merged_ts"]) == dt.datetime.fromisoformat(merged)
+        assert dt.datetime.fromisoformat(stored["released_ts"]) == dt.datetime.fromisoformat(
+            released
+        )
+        assert {key: stored[key] for key in ("merged_ts", "released_ts", "c_ci_usd")} == {
+            key: http_row[key] for key in ("merged_ts", "released_ts", "c_ci_usd")
+        }
+        assert http_row["c_ci_usd"] > 0
+        assert store.rolling_aggregates(now=now)[14][0]["c_ci_usd"] == http_row["c_ci_usd"]
+        assert stored["merged_ts_source"] == "github"
+        assert "merged_ts_source" not in http_row
+
+    outcomes["outcomes"][0].update(merged_ts_source="github", work_line="cold-cache")
+    with create_fleet_server(settings) as reopened:
+        reopened_store = reopened.app.outcome_store
+        assert reopened_store is not None
+        reopened_store.record_sample(
+            reopened.app.aggregator.sample_warehouse(reopened.app.shutdown_event), now=now
+        )
+        reopened.app.aggregator.close_warehouse_polls()
+        (stored_after_reopen,) = reopened_store.matured_cohort(7, now=now)
+        assert stored_after_reopen["merged_ts"] == stored["merged_ts"]
+        assert stored_after_reopen["merged_ts_source"] == "github"
+        assert stored_after_reopen["work_line"] == "cold-cache"
+
+
+def test_fleet_warehouse_is_disabled_by_default(fleet: FleetDashboardServer) -> None:
+    assert fleet.app.outcome_store is None
+    assert fleet.app.capacity_sampler is None
