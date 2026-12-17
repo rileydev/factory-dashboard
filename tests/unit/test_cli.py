@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import os
 import shlex
@@ -10,6 +12,8 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
+from urllib.request import Request
 
 import pytest
 
@@ -1148,7 +1152,114 @@ def test_fleet_starts_one_collector_and_tracks_repositories_after_sleep(
         )
         == 0
     )
+    assert apps[0].aggregator.github_collector is apps[0].github_collector
     assert len(stop_events) == 1 and stop_events[0] is apps[0].shutdown_event
     assert stop_events[0].is_set()
     assert tracked == [["owner/configured", "owner/observed-repo"]] * 2
     assert server.closed
+
+
+@pytest.mark.parametrize(
+    "coverage",
+    ["complete", "paged", "missing_page", "late_start", "wrong_key", "capped", "lifetime"],
+)
+def test_workspace_cli_app_exposes_drain_phase2_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, coverage: str
+) -> None:
+    import datetime as dt
+
+    from factory_dashboard import fleet_aggregator as fleet
+    from factory_dashboard.models import OutcomesSnapshot
+    from factory_dashboard.outcomes_econ import DEFAULT_RUNSON_RATES
+
+    now = dt.datetime.now(dt.UTC)
+    day = dt.timedelta(days=1)
+    key_hash = hashlib.sha256(LLM.encode()).hexdigest()
+    calls = []
+
+    def open_logs(request: Request, *, timeout: float) -> io.BytesIO:
+        calls.append(request)
+        url = urlsplit(request.full_url)
+        query = parse_qs(url.query)
+        assert url.path == "/spend/logs/v2"
+        assert query["api_key"] == [key_hash]
+        assert LLM not in request.full_url
+        assert request.get_header("Authorization") == f"Bearer {LLM}"
+        assert timeout > 0
+        page = int(query["page"][0])
+        page_size = int(query["page_size"][0])
+        rows = [
+            {
+                "request_id": "old",
+                "startTime": (now - 30 * day - dt.timedelta(hours=1)).isoformat(),
+                "api_key": key_hash,
+                "spend": 4,
+            },
+            {
+                "request_id": "inside",
+                "startTime": (now - day).isoformat(),
+                "api_key": "other" if coverage == "wrong_key" else key_hash,
+                "spend": 0.5,
+            },
+        ]
+        if coverage == "late_start":
+            rows.pop(0)
+        if coverage in ("paged", "missing_page"):
+            rows[1:1] = [
+                {**rows[0], "request_id": f"old-{index}", "spend": 1}
+                for index in range(page_size - 1)
+            ]
+        total = len(rows)
+        rows = rows[(page - 1) * page_size : page * page_size]
+        if coverage == "missing_page" and page == 2:
+            rows = []
+        payload = {
+            "data": rows,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "total_is_capped": coverage == "capped",
+        }
+        if coverage == "lifetime":
+            payload = {"info": {"spend": 0.5}}
+        return io.BytesIO(json.dumps(payload).encode())
+
+    monkeypatch.setenv("LITELLM_BASE_URL", "https://litellm.example")
+    monkeypatch.setenv("LITELLM_API_KEY", LLM)
+    monkeypatch.setattr("urllib.request.urlopen", open_logs)
+    run = {
+        "bead_id": "test-1",
+        "ts_utc": now.isoformat(),
+        "outcome": "merged",
+        "wall_s": 10,
+        "exact_cost_usd": 0.5,
+        "phase_timings_s": {"build": 7},
+        "promotion_source": "builder",
+    }
+    (tmp_path / "drain-runs.jsonl").write_text(json.dumps(run) + "\n")
+    data = OutcomesSnapshot(generated_utc=now.isoformat()).to_dict()
+    data["economics"] = {}
+    monkeypatch.setattr(cli.DashboardApp, "_build_outcomes", lambda self, stamp: data)
+    config = DashboardConfig(state_dir=tmp_path, repo_slug="owner/repo")
+    app = cli.build_dashboard_app(config, cli.TelemetrySettings())
+    result = app.get_outcomes()
+    assert result["repo_slug"] == "owner/repo"
+    evidence = result["economics"]["phase2_evidence"]
+    assert evidence["attempts"][0]["phase_timings_s"] == {"build": 7}
+    assert len(calls) == (2 if coverage in ("paged", "missing_page") else 1)
+    aggregate = fleet._aggregate_outcomes([("ws", "available", result)])
+    fleet._apply_phase2(
+        aggregate, {"ws": result}, [], {"ws": "owner/repo"}, dict(DEFAULT_RUNSON_RATES), now, 150
+    )
+    if coverage in ("complete", "paged"):
+        assert evidence["litellm_spend"] == {
+            "complete": True,
+            "start_utc": evidence["start_utc"],
+            "end_utc": evidence["end_utc"],
+            "spend_usd": 0.5,
+        }
+        assert aggregate["economics"]["litellm_reconciliation_ok"] is True
+        assert LLM not in json.dumps(evidence) and key_hash not in json.dumps(evidence)
+    else:
+        assert "litellm_spend" not in evidence
+        assert aggregate["economics"]["litellm_reconciliation_ok"] is None

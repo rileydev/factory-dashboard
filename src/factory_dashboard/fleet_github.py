@@ -19,7 +19,7 @@ from pathlib import Path
 from threading import Event, Lock
 from typing import Any
 from urllib.error import HTTPError
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from factory_dashboard.analytics import _parse_ts
@@ -35,6 +35,9 @@ _HISTORICAL_CHECK_INTERVAL = timedelta(days=1)
 _PAGE_SIZE = 100
 _ACTION_RUN_PAGE_LIMIT = 10  # GitHub caps filtered workflow-run lists at 1,000.
 _RELEASE_DEPLOYMENT_PAGE_LIMIT = 3
+_OUTCOME_EVENT_LIMIT = 40
+_OUTCOME_COMMIT_PAGE_LIMIT = 3
+_OPEN_PR_PAGE_LIMIT = 3
 _PR_COMMIT_PAGE_LIMIT = 3  # GitHub returns at most 250 PR commits.
 _PR_FILE_PAGE_LIMIT = 30  # GitHub returns at most 3,000 PR files.
 _MAX_TOKEN_BYTES = 4096
@@ -161,6 +164,9 @@ class GitHubRepoSnapshot:
     deployments: tuple[GitHubRecord, ...]
     unavailable_check_refs: tuple[str, ...] = ()
     incomplete_sections: tuple[str, ...] = ()
+    open_pull_requests: tuple[GitHubPullRequest, ...] | None = None
+    deployments_present: bool | None = None
+    action_runs_since: datetime | None = None
 
     @property
     def socket_security_checks(self) -> dict[str, tuple[GitHubRecord, ...]]:
@@ -197,6 +203,25 @@ def _record(value: Any) -> GitHubRecord:
 
 def _text(value: Any) -> str:
     return value if isinstance(value, str) else ""
+
+
+def _outcome_time(record: GitHubRecord, *, deployments: bool) -> datetime | None:
+    if not deployments:
+        if record.get("draft") or record.get("prerelease"):
+            return None
+        return _parse_ts(_text(record.get("published_at")))
+    if record.get("transient_environment") is True:
+        return None
+    statuses = record.get("statuses", ())
+    return min(
+        (
+            at
+            for value in (statuses if isinstance(statuses, (list, tuple)) else ())
+            if (status := _record(value)).get("state") == "success"
+            if (at := _parse_ts(_text(status.get("created_at")))) is not None
+        ),
+        default=None,
+    )
 
 
 def _int(value: Any) -> int | None:
@@ -262,11 +287,15 @@ class FleetGitHubCollector:
         timeout: float = 5.0,
         opener: Callable[..., Any] | None = None,
         clock: Callable[[], float] = time.time,
+        enrich_deployment_statuses: bool = False,
+        collect_outcome_evidence: bool = False,
     ) -> None:
         self._token = load_github_token(token_file)
         self._timeout = timeout
         self._open = opener or build_opener(ProxyHandler({}), _NoRedirectHandler()).open
         self._clock = clock
+        self._enrich_deployment_statuses = enrich_deployment_statuses
+        self._collect_outcome_evidence = collect_outcome_evidence
         self._pages: dict[str, _Page] = {}
         self._requested_pages: set[str] = set()
         self._reused_paths: set[str] = set()
@@ -434,21 +463,177 @@ class FleetGitHubCollector:
         return tuple(self._iter_list(path, params, wrapper=wrapper, page_limit=page_limit))
 
     def _recent_history(
-        self, path: str, cutoff: datetime, *, timestamp_field: str
-    ) -> tuple[tuple[GitHubRecord, ...], bool]:
+        self, path: str, cutoff: datetime, *, timestamp_field: str, include_older: bool = False
+    ) -> tuple[tuple[GitHubRecord, ...], bool, bool]:
         records: list[GitHubRecord] = []
-        more = False
+        more = present = False
         # A release may be published long after it was created. Check each
         # record's timestamp and bound requests independently of date order.
         for page, has_next in islice(self._list_pages(path, {}), _RELEASE_DEPLOYMENT_PAGE_LIMIT):
             more = has_next
+            present |= bool(page)
             for item in page:
                 timestamp = _parse_ts(
                     _text(item.get(timestamp_field)) or _text(item.get("created_at"))
                 )
-                if timestamp is None or timestamp >= cutoff:
+                if include_older or timestamp is None or timestamp >= cutoff:
                     records.append(item)
-        return tuple(records), more
+        return tuple(records), more, present
+
+    def _deployment_status_history(
+        self, root: str, records: tuple[GitHubRecord, ...], cutoff: datetime
+    ) -> tuple[tuple[GitHubRecord, ...], bool]:
+        enriched = []
+        incomplete = False
+        requests = 0
+        boundaries: set[str] = set()
+        ordered = sorted(
+            records,
+            key=lambda record: (
+                _parse_ts(_text(record.get("created_at"))) or datetime.max.replace(tzinfo=UTC)
+            ),
+            reverse=True,
+        )
+        for record in ordered:
+            item = dict(record)
+            created = _parse_ts(_text(item.get("created_at")))
+            recent = created is None or created >= cutoff
+            if recent:
+                enriched.append(item)
+            if item.get("transient_environment") is True:
+                continue
+            environment = _text(item.get("environment"))
+            # An older deployment may have succeeded recently. Look back to
+            # the first pre-window success in each environment for comparison.
+            if not recent and environment in boundaries:
+                continue
+            if requests >= _OUTCOME_EVENT_LIMIT or not (deployment_id := _int(item.get("id"))):
+                incomplete = True
+                continue
+            requests += 1
+            try:
+                pages = self._list_pages(f"{root}/deployments/{deployment_id}/statuses", {})
+                statuses = []
+                more = False
+                for page, has_next in islice(pages, _RELEASE_DEPLOYMENT_PAGE_LIMIT):
+                    more = has_next
+                    statuses.extend(page)
+                # A later inactive status can come from deployment rotation.
+                item["statuses"] = statuses
+                incomplete |= more
+            except GitHubRateLimited:
+                raise
+            except GitHubCollectionError:
+                incomplete = True
+                continue
+            if (success := _outcome_time(item, deployments=True)) is not None:
+                if not recent:
+                    enriched.append(item)
+                    if success < cutoff and not more:
+                        boundaries.add(environment)
+            elif any(status.get("state") == "success" for status in statuses):
+                incomplete = True
+        return tuple(enriched), incomplete
+
+    def _comparison_pages(
+        self, root: str, base: str, ref: str
+    ) -> Iterator[tuple[list[GitHubRecord], bool]]:
+        comparison = f"{quote(base, safe='')}...{quote(ref, safe='')}"
+        path = f"{root}/compare/{comparison}"
+        expected = None
+        count = 0
+        for index in range(1, _OUTCOME_COMMIT_PAGE_LIMIT + 1):
+            page = self._get_page(path, index, {})
+            data = _record(page.data)
+            commits = data.get("commits")
+            total = _int(data.get("total_commits"))
+            if not isinstance(commits, list) or total is None or expected not in (None, total):
+                raise GitHubCollectionError("Invalid GitHub comparison response")
+            expected = total
+            count += len(commits)
+            yield commits, page.has_next or count != expected
+            if not page.has_next:
+                return
+
+    def _outcome_commits(
+        self, root: str, ref: str, base: str | None, cutoff: datetime
+    ) -> tuple[list[str], bool]:
+        pages = (
+            self._list_pages(f"{root}/commits", {"sha": ref})
+            if base is None
+            else self._comparison_pages(root, base, ref)
+        )
+        shas = []
+        more = incomplete = False
+        for page, has_next in islice(pages, _OUTCOME_COMMIT_PAGE_LIMIT):
+            more = has_next
+            for value in page:
+                commit = _record(value)
+                sha = _text(commit.get("sha"))
+                date = _parse_ts(
+                    _text(_record(_record(commit.get("commit")).get("committer")).get("date"))
+                )
+                if sha:
+                    shas.append(sha)
+                incomplete |= not sha or date is None or date < cutoff
+        incomplete |= len(set(shas)) != len(shas) or (base is None and not shas)
+        return shas, more or incomplete
+
+    def _outcome_history(
+        self,
+        root: str,
+        records: tuple[GitHubRecord, ...],
+        cutoff: datetime,
+        *,
+        history_complete: bool,
+        deployments: bool = False,
+    ) -> tuple[GitHubRecord, ...]:
+        items = [dict(record) for record in records]
+        events = sorted(
+            (at, index)
+            for index, item in enumerate(items)
+            if (at := _outcome_time(item, deployments=deployments)) is not None
+        )
+        previous: dict[str, str] = {}
+        ranges = []
+        for at, index in events:
+            item = items[index]
+            environment = _text(item.get("environment")) if deployments else ""
+            ref = _text(item.get("sha" if deployments else "tag_name"))
+            base = previous.get(environment)
+            previous[environment] = ref
+            if at >= cutoff:
+                ranges.append((at, index, base, ref))
+
+        for position, (_, index, base, ref) in enumerate(reversed(ranges)):
+            item = items[index]
+            item["commit_shas"] = []
+            item["commit_shas_complete"] = False
+            if (
+                position >= _OUTCOME_EVENT_LIMIT
+                or not ref
+                or base == ""
+                or (base is None and not history_complete)
+            ):
+                continue
+            try:
+                item["commit_shas"], gap = self._outcome_commits(root, ref, base, cutoff)
+                item["commit_shas_complete"] = not gap
+            except GitHubRateLimited:
+                raise
+            except GitHubCollectionError:
+                continue
+        # Keep the older delivery only as a comparison boundary.
+        recent_events = {index for _, index, _, _ in ranges}
+        time_field = "created_at" if deployments else "published_at"
+        return tuple(
+            item
+            for index, item in enumerate(items)
+            if (at := _parse_ts(_text(item.get(time_field)) or _text(item.get("created_at"))))
+            is None
+            or at >= cutoff
+            or index in recent_events
+        )
 
     def _recent_closed_prs(self, root: str, cutoff: datetime) -> Iterator[GitHubRecord]:
         params = {"state": "closed", "sort": "updated", "direction": "desc"}
@@ -650,6 +835,8 @@ class FleetGitHubCollector:
         action_runs: dict[int, GitHubActionRun] = {}
         checks = self._checks.setdefault(slug, {})
         pending = ["pull_requests", "action_runs", "check_runs", "releases", "deployments"]
+        if self._collect_outcome_evidence:
+            pending.append("open_pull_requests")
         capped: list[str] = []
         snapshot = previous
         refs: dict[str, datetime] = {}
@@ -674,7 +861,9 @@ class FleetGitHubCollector:
                     action_runs[collected_run.data["id"]] = collected_run
             if more:
                 capped.append("action_runs")
-            snapshot = replace(snapshot, action_runs=tuple(action_runs.values()))
+            snapshot = replace(
+                snapshot, action_runs=tuple(action_runs.values()), action_runs_since=cutoff
+            )
             pending.pop(0)
 
             refs = self._check_refs(snapshot)
@@ -683,19 +872,62 @@ class FleetGitHubCollector:
             self._checks[slug] = {sha: checks[sha] for sha in refs}
             pending.pop(0)
 
-            releases, more = self._recent_history(
-                f"{root}/releases", cutoff, timestamp_field="published_at"
-            )
+            try:
+                releases, more, _ = self._recent_history(
+                    f"{root}/releases",
+                    cutoff,
+                    timestamp_field="published_at",
+                    include_older=self._collect_outcome_evidence,
+                )
+            except _GitHubHTTPError as exc:
+                if not self._collect_outcome_evidence or exc.status not in (403, 404):
+                    raise
+                releases, more = (), True
+            if self._collect_outcome_evidence:
+                releases = self._outcome_history(root, releases, cutoff, history_complete=not more)
             if more:
                 capped.append("releases")
             snapshot = replace(snapshot, releases=releases)
             pending.pop(0)
-            deployments, more = self._recent_history(
-                f"{root}/deployments", cutoff, timestamp_field="created_at"
-            )
+            try:
+                deployments, more, present = self._recent_history(
+                    f"{root}/deployments",
+                    cutoff,
+                    timestamp_field="created_at",
+                    include_older=self._collect_outcome_evidence
+                    and self._enrich_deployment_statuses,
+                )
+            except _GitHubHTTPError as exc:
+                if not self._collect_outcome_evidence or exc.status not in (403, 404):
+                    raise
+                deployments, more, present = (), True, None
+            if self._enrich_deployment_statuses:
+                deployments, incomplete = self._deployment_status_history(root, deployments, cutoff)
+                if self._collect_outcome_evidence:
+                    deployments = self._outcome_history(
+                        root,
+                        deployments,
+                        cutoff,
+                        history_complete=not (more or incomplete),
+                        deployments=True,
+                    )
+                more |= incomplete
             if more:
                 capped.append("deployments")
-            snapshot = replace(snapshot, deployments=deployments)
+            snapshot = replace(snapshot, deployments=deployments, deployments_present=present)
+            pending.pop(0)
+            if self._collect_outcome_evidence:
+                open_prs = []
+                previous_open = {pr.number: pr for pr in previous.open_pull_requests or ()}
+                pages = self._list_pages(f"{root}/pulls", {"state": "open"})
+                more = False
+                for page, has_next in islice(pages, _OPEN_PR_PAGE_LIMIT):
+                    more = has_next
+                    for pr in page:
+                        open_prs.append(self._pull_request(root, pr, previous_open))
+                if more:
+                    capped.append("open_pull_requests")
+                snapshot = replace(snapshot, open_pull_requests=tuple(open_prs))
         except GitHubRateLimited:
             # Checkpoint hydrated records so retrying a cold collection after a
             # rate limit can finish the remaining work without refetching them.

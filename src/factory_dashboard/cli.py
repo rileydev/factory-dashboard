@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import math
 import os
@@ -16,10 +17,12 @@ import tempfile
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
+from functools import partial
 from pathlib import Path
 from types import FrameType
 from typing import Any
 
+from factory_dashboard.fleet_aggregator import add_workspace_outcome_evidence
 from factory_dashboard.fleet_discovery import normalize_coder_url
 from factory_dashboard.fleet_github import FleetGitHubCollector, GitHubCollectionError
 from factory_dashboard.fleet_server import FleetApp, create_fleet_server
@@ -28,6 +31,7 @@ from factory_dashboard.models import (
     DashboardConfig,
     parse_coder_base_path,
 )
+from factory_dashboard.outcomes_econ import read_litellm_window_spend
 from factory_dashboard.security import build_security_policy, parse_external_access_url
 from factory_dashboard.server import DashboardApp, create_server
 from factory_dashboard.telemetry import (
@@ -235,13 +239,43 @@ def resolve_telemetry_settings(
     )
 
 
+class _WorkspaceDashboardApp(DashboardApp):
+    def __init__(
+        self,
+        config: DashboardConfig,
+        telemetry_service: TelemetryService,
+        analytics_cache_ttl_s: float,
+        *,
+        litellm_base_url: str,
+        litellm_api_key: str,
+    ) -> None:
+        super().__init__(
+            config,
+            telemetry_service=telemetry_service,
+            analytics_cache_ttl_s=analytics_cache_ttl_s,
+        )
+        self._load_litellm_spend = partial(
+            read_litellm_window_spend, litellm_base_url, litellm_api_key
+        )
+
+    def _build_outcomes(self, now: dt.datetime) -> dict[str, Any]:
+        data = super()._build_outcomes(now)
+        repo = self.config.repo_slug or _read_drain_repo_slug(self.config.state_dir)
+        add_workspace_outcome_evidence(
+            data, self.config.state_dir, repo, now, load_litellm_spend=self._load_litellm_spend
+        )
+        return data
+
+
 def build_dashboard_app(config: DashboardConfig, settings: TelemetrySettings) -> DashboardApp:
     """Build the single-workspace app with the resolved telemetry settings."""
+    litellm_base_url = os.environ.get("LITELLM_BASE_URL", "")
+    litellm_api_key = os.environ.get("LITELLM_API_KEY", "")
     telemetry = TelemetryService(
         config.repo_dir,
         beads_dir=config.beads_dir,
-        litellm_base_url=os.environ.get("LITELLM_BASE_URL", ""),
-        litellm_api_key=os.environ.get("LITELLM_API_KEY", ""),
+        litellm_base_url=litellm_base_url,
+        litellm_api_key=litellm_api_key,
         beads_cache_ttl_s=config.beads_cache_ttl_s,
         budget_cache_ttl_s=config.budget_cache_ttl_s,
         sampler=CgroupTelemetrySampler(
@@ -250,10 +284,12 @@ def build_dashboard_app(config: DashboardConfig, settings: TelemetrySettings) ->
             history_maxlen=settings.history_max_samples,
         ),
     )
-    return DashboardApp(
+    return _WorkspaceDashboardApp(
         config,
         telemetry_service=telemetry,
         analytics_cache_ttl_s=settings.analytics_cache_ttl_s,
+        litellm_base_url=litellm_base_url,
+        litellm_api_key=litellm_api_key,
     )
 
 
@@ -268,6 +304,11 @@ class _FleetAppWithGitHub(FleetApp):
     ) -> None:
         super().__init__(config, host_telemetry=host_telemetry, host_sampler=host_sampler)
         self.github_collector = collector
+        self.aggregator.github_collector = collector
+        self.aggregator.human_hourly_rate_usd = config.human_hourly_rate_usd
+        self.aggregator.github_repositories = (
+            (config.repo_slug.lower(),) if config.repo_slug else ()
+        )
         self._github_repositories: set[str] = set()
         if config.repo_slug:
             self._github_repositories.add(config.repo_slug)
@@ -280,7 +321,9 @@ class _FleetAppWithGitHub(FleetApp):
             for workspace in self.aggregator.get_overview().workspaces
             if workspace.repo_slug
         )
-        return sorted(self._github_repositories)
+        repositories = sorted(self._github_repositories)
+        self.aggregator.github_repositories = tuple(repo.lower() for repo in repositories)
+        return repositories
 
     def start_github_collection(self) -> None:
         threading.Thread(
@@ -302,7 +345,10 @@ def build_fleet_app(config: DashboardConfig, settings: TelemetrySettings) -> Fle
     )
     if config.github_token_file is not None:
         collector = FleetGitHubCollector(
-            config.github_token_file, timeout=config.fleet_request_timeout_s
+            config.github_token_file,
+            timeout=config.fleet_request_timeout_s,
+            enrich_deployment_statuses=True,
+            collect_outcome_evidence=True,
         )
         return _FleetAppWithGitHub(
             config, collector, host_telemetry=settings.host_telemetry, host_sampler=sampler
