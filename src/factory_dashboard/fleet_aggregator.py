@@ -8,20 +8,36 @@ import http.client
 import json
 import math
 import os
+import re
 import socket
 import threading
 import time
 import urllib.error
 import urllib.request
 from collections import Counter, defaultdict, deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import suppress
+from itertools import chain
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from factory_dashboard.analytics import _parse_ts, scrub_text
+from factory_dashboard.analytics import (
+    MAX_RUNS_BYTES,
+    _parse_ts,
+    _run_completion,
+    read_run_lines,
+    scrub_text,
+)
+from factory_dashboard.fleet_github import (
+    FleetGitHubCollector,
+    GitHubCollectionError,
+    GitHubPullRequest,
+    GitHubRepoSnapshot,
+)
 from factory_dashboard.models import (
+    DEFAULT_HUMAN_HOURLY_RATE_USD,
     FLEET_SCHEMA_VERSION,
     MAX_SNAPSHOT_BYTES,
     OUTCOMES_SCHEMA_VERSION,
@@ -42,7 +58,36 @@ from factory_dashboard.models import (
     TimeBucketMetrics,
     utc_now,
 )
-from factory_dashboard.outcomes_flow import _stage
+from factory_dashboard.outcomes_econ import (
+    DEFAULT_RUNSON_RATES,
+    acceptance_yield,
+    drain_attempt_costs,
+    human_event_minutes,
+    reconcile_llm_spend,
+    runson_job_cost,
+)
+from factory_dashboard.outcomes_flow import (
+    FUNNEL_STAGES,
+    _stage,
+    dora_events,
+    duration,
+    exact_funnel,
+    first_commit_time,
+    human_response_samples,
+)
+from factory_dashboard.outcomes_quality import (
+    ci_tree_observations,
+    exact_autonomy,
+    flaky_trees,
+    gate_flags,
+    github_cohort,
+    github_steering,
+    protected_touches,
+    read_outcome_history,
+    retired_invocations,
+    runtime_jobs,
+    socket_verdict,
+)
 from factory_dashboard.server import scrub_outcomes
 from factory_dashboard.telemetry import scrub_secret
 
@@ -129,6 +174,1097 @@ def _sum_numbers(
         return None
     result = sum(observed)
     return result if observed and math.isfinite(result) else None
+
+
+_PR_REF = re.compile(
+    r"^https://github\.com/([\w.-]+/[\w.-]+)/pull/([1-9][0-9]{0,9})(?:[/?#]|$)", re.I
+)
+_PHASE2_ATTEMPT_FIELDS = (
+    "bead_id",
+    "pr_url",
+    "pr_number",
+    "merge_sha",
+    "outcome",
+    "status",
+    "is_resume",
+    "wall_s",
+    "failure_reason",
+    "human_override",
+    "human_code_edit",
+    "draft_status",
+    "docs_sync",
+    "exact_cost_usd",
+    "cost_usd",
+    "phase_costs_usd",
+    "model_costs_usd",
+    "phase_timings_s",
+    "ci_cycles",
+    "models_used",
+    "review_rounds",
+    "visual_rounds",
+    "pack_sha",
+    "effective_config_sha",
+    "gate_flags",
+    "gate_override",
+    "pushed_shas",
+    "promotion_source",
+    "tree_sha",
+)
+_EVIDENCE_BUDGET = 256 * 1024
+
+
+def add_workspace_outcome_evidence(
+    data: dict[str, Any],
+    state_dir: Path,
+    repo_slug: str,
+    now: dt.datetime,
+    *,
+    load_litellm_spend: Callable[[dt.datetime, dt.datetime], dict[str, object] | None]
+    | None = None,
+) -> None:
+    """Put bounded drain evidence on the existing workspace outcomes wire."""
+    if data.get("error"):
+        return
+    start = now - dt.timedelta(days=data["window_days"])
+    data["repo_slug"] = repo_slug
+    outcomes = data["outcomes"]
+    shipped = {_str(row["bead_id"]) for row in outcomes}
+    run_path = state_dir / "drain-runs.jsonl"
+    raw = read_run_lines(run_path)
+    completed = [(at, run) for run in raw if (at := _run_completion(run)[0]) and at <= now]
+    completed.sort(key=lambda entry: entry[0])
+    linked_beads = shipped | {
+        bead
+        for _, run in completed
+        if (_pr_ref(run, repo_slug) or run.get("merge_sha")) and (bead := _str(run.get("bead_id")))
+    }
+    window_runs = [run for at, run in completed if at >= start]
+    costs = iter(drain_attempt_costs(window_runs))
+    infra = duration(data["economics"].get("c_infra_used_usd")) or 0.0
+    idle_infra = duration(data["economics"].get("c_infra_idle_tax_usd")) or 0.0
+    wall = sum(duration(run.get("wall_s")) or 0.0 for run in window_runs)
+    attempts = []
+    prior_cost_attempts = []
+    exact = []
+    for at, row in completed:
+        exact_cost = duration(row.get("exact_cost_usd"))
+        legacy_cost = duration(row.get("cost_usd"))
+        cost = next(costs) if at >= start else None
+        if cost is None:
+            if not (
+                _str(row.get("bead_id")) in linked_beads
+                or _pr_ref(row, repo_slug)
+                or row.get("merge_sha")
+            ):
+                continue
+            skip_cost = exact_cost if exact_cost is not None else legacy_cost
+        else:
+            skip_cost = cost
+        if row.get("outcome") == "skip" and not skip_cost:
+            continue
+        attempt = {field: row[field] for field in _PHASE2_ATTEMPT_FIELDS if field in row}
+        attempt["ts_utc"] = at.isoformat()
+        if cost is not None:
+            if exact_cost is not None or legacy_cost is not None:
+                attempt["c_llm_usd"] = cost
+            attempt["c_infra_usd"] = (
+                (duration(row.get("wall_s")) or 0.0) / wall * infra if wall else 0.0
+            )
+            exact.append(exact_cost)
+        elif not (infra or idle_infra):
+            # Historical attempts have no historical allocation for metered infrastructure.
+            attempt["c_infra_usd"] = 0.0
+        if at < start and _str(row.get("bead_id")) not in shipped:
+            prior_cost_attempts.append(attempt)
+        else:
+            attempts.append(attempt)
+
+    history = {}
+    bead_ids = shipped | {_str(run.get("bead_id")) for run in attempts}
+    for kind in ("review", "visual"):
+        unique = {}
+        for row in read_outcome_history(state_dir, f"{kind}-history.jsonl", start, now, bead_ids):
+            item = {
+                field: row[field]
+                for field in (
+                    "bead_id",
+                    "ts_utc",
+                    "run_id",
+                    "attempt_id",
+                    "round",
+                    "round_num",
+                    "tree_sha",
+                    "verdict",
+                    "head_sha",
+                    "deterministic_ok",
+                    "vlm_verdict",
+                )
+                if field in row
+            }
+            unique[json.dumps(item, sort_keys=True)] = item
+        history[kind] = sorted(unique.values(), key=lambda row: row["ts_utc"])
+    if not attempts and not prior_cost_attempts and not any(history.values()):
+        return
+
+    report: dict[str, Any] = {
+        "start_utc": start.isoformat(),
+        "end_utc": now.isoformat(),
+        "total_attempts": len(exact),
+        "exact_cost_attempts": sum(cost is not None for cost in exact),
+        "exact_cost_usd": sum(cost for cost in exact if cost is not None)
+        if any(cost is not None for cost in exact)
+        else None,
+        "attempts": [],
+        "review_history": [],
+        "visual_history": [],
+        "prior_cost_attempts": [],
+    }
+    with suppress(OSError):
+        if run_path.stat(follow_symlinks=False).st_size > MAX_RUNS_BYTES:
+            report["attempts_truncated"] = True
+    remaining = _EVIDENCE_BUDGET
+    for key, rows in (
+        ("attempts", attempts),
+        ("review_history", history["review"]),
+        ("visual_history", history["visual"]),
+        ("prior_cost_attempts", prior_cost_attempts),
+    ):
+        for row in reversed(rows):
+            size = len(json.dumps(row, ensure_ascii=True).encode()) + 2
+            if size > remaining:
+                report[f"{key}_truncated"] = True
+                break
+            report[key].append(row)
+            remaining -= size
+        report[key].reverse()
+    if (
+        load_litellm_spend is not None
+        and exact
+        and all(cost is not None for cost in exact)
+        and not report.get("attempts_truncated")
+        and (spend := load_litellm_spend(start, now)) is not None
+    ):
+        report["litellm_spend"] = spend
+    data["economics"]["phase2_evidence"] = report
+
+
+def _pr_ref(row: dict[str, Any], repo: str) -> tuple[str, int] | None:
+    if match := _PR_REF.match(_str(row.get("pr_url"))):
+        return match[1].lower(), int(match[2])
+    if repo and 0 < (number := _int(row.get("pr_number"))):
+        return repo, number
+    return None
+
+
+def _pct(numerator: float, denominator: float) -> float | None:
+    return 100 * numerator / denominator if denominator > 0 else None
+
+
+def _record_ci_flakiness(
+    governance: dict[str, Any], source: str, flips: int, measured: int
+) -> None:
+    by_source = governance.setdefault("flaky_ci_by_source", {})
+    by_source[source] = {"pct": _pct(flips, measured), "n": measured}
+    by_source[source]["alert"] = bool(measured and flips / measured >= 0.05)
+    # Drain cycles and GitHub jobs can describe the same runs at different granularity.
+    # Surface the higher measured rate and keep the underlying counts separate.
+    observed = {name: row for name, row in by_source.items() if row["n"]}
+    selected = max(observed, key=lambda name: observed[name]["pct"], default=None)
+    summary = observed.get(selected, {"pct": None, "n": 0, "alert": False})
+    governance.update(
+        flaky_ci_pct=summary["pct"],
+        flaky_ci_n=summary["n"],
+        flaky_ci_alert=summary["alert"],
+        flaky_ci_source=selected,
+    )
+
+
+def _phase2_dora(
+    result: dict[str, Any],
+    snapshots: Sequence[GitHubRepoSnapshot],
+    generated: set[tuple[str, int]],
+    now: dt.datetime,
+    github_complete: bool,
+) -> tuple[dict[tuple[str, int], dt.datetime], dict[tuple[str, int], dt.datetime]]:
+    published: dict[tuple[str, int], dt.datetime] = {}
+    deployed: dict[tuple[str, int], dt.datetime] = {}
+    counts: Counter[tuple[str, int, str]] = Counter()
+    lead_times: dict[tuple[str, int, str], list[float]] = defaultdict(list)
+    partial_lead_times: set[str] = set()
+    coverage: dict[str, bool] = {}
+    for kind in ("releases", "deployments"):
+        coverage[kind] = github_complete and all(
+            kind not in snapshot.incomplete_sections
+            and "pull_requests" not in snapshot.incomplete_sections
+            for snapshot in snapshots
+        )
+    coverage["delivery"] = github_complete
+    for snapshot in snapshots:
+        repo = snapshot.repo_slug
+        use_releases = (
+            not snapshot.deployments
+            and snapshot.deployments_present is not True
+            and "deployments" not in snapshot.incomplete_sections
+        )
+        statuses_observed = all(
+            deployment.get("transient_environment") is True
+            or isinstance(deployment.get("statuses"), (list, tuple))
+            for deployment in snapshot.deployments
+        )
+        coverage["deployments"] &= statuses_observed
+        coverage["delivery"] &= (
+            "pull_requests" not in snapshot.incomplete_sections
+            and ("releases" if use_releases else "deployments") not in snapshot.incomplete_sections
+            and (use_releases or statuses_observed)
+        )
+        for kind, at, prs, membership_complete in dora_events(snapshot):
+            if at > now:
+                continue
+            preferred = (kind == "releases") == use_releases
+            series_names = (kind, "delivery") if preferred else (kind,)
+            in_window = at >= now - dt.timedelta(days=30)
+            if not membership_complete and in_window:
+                partial_lead_times.update(series_names)
+                if not prs:
+                    for series in series_names:
+                        coverage[series] = False
+            first_delivery = published if kind == "releases" else deployed
+            newly_delivered = {pr.number for pr in prs if (repo, pr.number) not in first_delivery}
+            for pr in prs:
+                first_delivery.setdefault((repo, pr.number), at)
+            if not prs or not in_window:
+                continue
+            cohorts = {"combined"}
+            samples = []
+            for pr in prs:
+                cohort = "agent" if (repo, pr.number) in generated else "human"
+                cohorts.add(cohort)
+                if pr.number in newly_delivered:
+                    first = first_commit_time(pr)
+                    if first and first <= at:
+                        samples.append((cohort, (at - first).total_seconds()))
+                    else:
+                        partial_lead_times.update(series_names)
+            for days in (7, 30):
+                if at < now - dt.timedelta(days=days):
+                    continue
+                for series in series_names:
+                    counts.update((series, days, cohort) for cohort in cohorts)
+                    for cohort, lead_time in samples:
+                        lead_times[series, days, cohort].append(lead_time)
+    result["dora"] = {
+        kind: {
+            "collection_complete": complete,
+            "lead_time_complete": complete and kind not in partial_lead_times,
+            **{
+                str(days): {
+                    "count": counts[kind, days, "combined"],
+                    **{
+                        cohort: {
+                            "count": counts[kind, days, cohort],
+                            "lead_time": _stage(
+                                "lead_time", lead_times[kind, days, cohort], source="timeline"
+                            ).to_dict(),
+                        }
+                        for cohort in ("agent", "human")
+                    },
+                }
+                for days in (7, 30)
+            },
+        }
+        for kind, complete in coverage.items()
+    }
+    if coverage["releases"]:
+        result["scorecard"]["speed"]["dora_releases_30d"] = counts["releases", 30, "combined"]
+    return published, deployed
+
+
+def _phase2_ci_and_governance(
+    result: dict[str, Any],
+    snapshots: Sequence[GitHubRepoSnapshot],
+    generated: set[tuple[str, int]],
+    rates: dict[str, float],
+    start: dt.datetime,
+    end: dt.datetime,
+    github_complete: bool,
+) -> tuple[dict[tuple[str, int], float], dict[tuple[str, int], float], bool]:
+    ci: dict[tuple[str, int], float] = defaultdict(float)
+    lifetime_ci: dict[tuple[str, int], float] = defaultdict(float)
+    counts: Counter[str] = Counter()
+    hosted_seconds = priced = 0.0
+    violations = []
+    complete = github_complete and all(
+        "action_runs" not in snapshot.incomplete_sections for snapshot in snapshots
+    )
+    ambiguous_window: set[tuple[str, int]] = set()
+    allocation_gap = False
+    for snapshot in snapshots:
+        repo = snapshot.repo_slug
+        by_sha: dict[str, set[int]] = defaultdict(set)
+        by_commit: dict[str, set[int]] = defaultdict(set)
+        pull_requests = (*snapshot.pull_requests, *(snapshot.open_pull_requests or ()))
+        pr_numbers = {pr.number for pr in pull_requests}
+        for pr in pull_requests:
+            for sha in (pr.head_sha, pr.merge_commit_sha):
+                if sha:
+                    by_sha[sha].add(pr.number)
+            for commit in pr.commits:
+                if sha := _str(commit.data.get("sha")):
+                    by_commit[sha].add(pr.number)
+            merged = _parse_ts(pr.merged_at or "")
+            if (repo, pr.number) not in generated or not merged or not start <= merged <= end:
+                continue
+            counts["merged"] += 1
+            touches = protected_touches(pr)
+            if touches:
+                violations.append(
+                    {"repo_slug": repo, "pr_number": pr.number, "paths": list(touches)}
+                )
+            if touches or (
+                "files" not in pr.incomplete_sections and (pr.files or pr.changed_files == 0)
+            ):
+                counts["audited"] += 1
+            verdict = socket_verdict(pr, snapshot)
+            if verdict is not None:
+                counts["socket"] += 1
+                counts["clean"] += verdict
+        flaky, measured = flaky_trees(ci_tree_observations(snapshot, start, end))
+        counts["flaky_ci"] += flaky
+        counts["ci_n"] += measured
+        ci_start = min(snapshot.action_runs_since or start, start)
+        for job in runtime_jobs(snapshot, ci_start, end):
+            in_window = job.at >= start
+            counts["jobs"] += in_window
+            if not job.runson:
+                if in_window:
+                    hosted_seconds += job.duration_s or 0.0
+                    counts["untimed_non_runson"] += job.duration_s is None
+                continue
+            counts["runson"] += in_window
+            direct = set(job.pull_requests)
+            numbers = direct or by_sha.get(job.head_sha) or by_commit.get(job.head_sha, set())
+            # The same SHA can be on several PRs. Do not charge each of them.
+            if len(numbers) > 1 or job.duration_s is None:
+                allocation_gap = True
+                if in_window:
+                    ambiguous_window.update((repo, number) for number in numbers)
+            if job.duration_s is None:
+                counts["unpriced_ci"] += in_window
+                continue
+            cost = runson_job_cost(job.label, job.duration_s, rates)
+            if in_window:
+                priced += cost
+            if not numbers or numbers.isdisjoint(pr_numbers):
+                counts["unattributed_ci"] += in_window
+                allocation_gap = True
+            elif len(numbers) == 1:
+                ref = repo, next(iter(numbers))
+                lifetime_ci[ref] += cost
+                if in_window:
+                    ci[ref] += cost
+    score = result["scorecard"]["governance"]
+    score.update(
+        runson_runtime_pct=_pct(counts["runson"], counts["jobs"]),
+        gh_hosted_minutes=(
+            hosted_seconds / 60
+            if hosted_seconds or (complete and not counts["untimed_non_runson"])
+            else None
+        ),
+        protected_path_pct=_pct(counts["audited"] - len(violations), counts["audited"]),
+        socket_clean_pct=_pct(counts["clean"], counts["socket"]),
+    )
+    result["governance"].update(
+        jobs_observed=counts["jobs"],
+        runtime_collection_complete=complete,
+        gh_hosted_minutes_alert=hosted_seconds > 0,
+        untimed_non_runson_jobs=counts["untimed_non_runson"],
+        protected_path_violations=violations,
+        protected_path_alert=bool(violations),
+        protected_path_audited_prs=counts["audited"],
+        protected_path_collection_complete=github_complete
+        and all("pull_requests" not in snapshot.incomplete_sections for snapshot in snapshots)
+        and counts["audited"] == counts["merged"],
+        merged_agent_prs=counts["merged"],
+        socket_evaluated_prs=counts["socket"],
+    )
+    _record_ci_flakiness(result["governance"], "github", counts["flaky_ci"], counts["ci_n"])
+    result["economics"].update(
+        priced_ci_usd=priced,
+        ci_cost_complete=complete and not counts["unpriced_ci"],
+        unpriced_ci_jobs=counts["unpriced_ci"],
+        unattributed_ci_jobs=counts["unattributed_ci"],
+    )
+    for ref in ambiguous_window:
+        ci.pop(ref, None)
+    return ci, lifetime_ci, complete and not allocation_gap
+
+
+def _phase2_drain_details(
+    row: dict[str, Any],
+    attempts: Sequence[dict[str, Any]],
+    history: dict[str, list[dict[str, Any]]],
+) -> None:
+    for field in ("pack_sha", "effective_config_sha", "promotion_source"):
+        if values := [_str(run.get(field)) for run in attempts if _str(run.get(field))]:
+            row[field] = values[-1]
+    latest_flags = next(
+        (run["gate_flags"] for run in reversed(attempts) if "gate_flags" in run), None
+    )
+    if latest_flags is not None:
+        row["gate_flags"] = gate_flags(latest_flags)
+    for field in ("review_rounds", "visual_rounds", "ci_cycles"):
+        counts = [
+            len(value) if field == "ci_cycles" and isinstance(value, list) else value
+            for run in attempts
+            if (value := run.get(field)) is not None
+        ]
+        if counts and all(type(count) is int and count >= 0 for count in counts):
+            row[field] = sum(counts)
+    for kind, entries in history.items():
+        rounds = {
+            (
+                _str(
+                    entry.get("attempt_id")
+                    or entry.get("run_id")
+                    or entry.get("tree_sha")
+                    or entry.get("head_sha")
+                    or entry.get("ts_utc")
+                ),
+                number,
+            )
+            for entry in entries
+            if (number := _int(entry.get("round_num", entry.get("round")))) > 0
+        }
+        if rounds:
+            row[f"{kind}_rounds"] = max(_int(row.get(f"{kind}_rounds")), len(rounds))
+    for key in ("phase_costs_usd", "model_costs_usd"):
+        totals: dict[str, float] = defaultdict(float)
+        for run in attempts:
+            for name, amount in _dict(run.get(key)).items():
+                if (cost := duration(amount)) is not None:
+                    totals[name] += cost
+        if totals:
+            row[key] = dict(totals)
+
+
+def _phase2_drain_rollup(
+    result: dict[str, Any],
+    reports: dict[str, dict[str, Any]],
+    repos: dict[str, str],
+) -> None:
+    economy = result["economics"]
+    economy["exact_llm_cost_usd"] = _sum_numbers(list(reports.values()), "exact_cost_usd")
+    economy["exact_llm_attempts"] = sum(
+        _int(report.get("exact_cost_attempts")) for report in reports.values()
+    )
+    economy["llm_attempts"] = sum(_int(report.get("total_attempts")) for report in reports.values())
+    reconciliation = {}
+    model_counts = []
+    visual = []
+    ci_cycles = []
+    cost_breakdown: dict[str, dict[str, float]] = {
+        key: defaultdict(float) for key in ("phase_costs_usd", "model_costs_usd")
+    }
+    review_cost = 0.0
+    review_rounds = unpriced_rounds = 0
+    for slug, report in reports.items():
+        starts = _parse_ts(_str(report.get("start_utc")))
+        ends = _parse_ts(_str(report.get("end_utc")))
+        count = _int(report.get("total_attempts"))
+        exact = (
+            _num(report.get("exact_cost_usd"))
+            if count == _int(report.get("exact_cost_attempts"))
+            and not report.get("attempts_truncated")
+            else None
+        )
+        spend = _dict(report.get("litellm_spend"))
+        difference, verified = (
+            reconcile_llm_spend(exact, spend, starts, ends) if starts and ends else (None, None)
+        )
+        reconciliation[slug] = {"difference_pct": difference, "within_5_pct": verified}
+        priced_beads = set()
+        run_rounds: Counter[str] = Counter()
+        for entry in _list(report.get("attempts")):
+            run = _dict(entry)
+            at = _parse_ts(_str(run.get("ts_utc")))
+            if starts is None or ends is None or at is None or not starts <= at <= ends:
+                continue
+            model_counts.append(retired_invocations(run.get("models_used")))
+            for key, totals in cost_breakdown.items():
+                for name, value in _dict(run.get(key)).items():
+                    if (cost := duration(value)) is not None:
+                        totals[name] += cost
+            for value in _list(run.get("ci_cycles")):
+                cycle = _dict(value)
+                if tree := _str(cycle.get("tree_sha") or run.get("tree_sha")):
+                    ci_cycles.append(
+                        (
+                            f"{repos.get(slug) or slug}/{tree}",
+                            _str(cycle.get("workflow")) or "ci",
+                            _str(
+                                cycle.get("conclusion")
+                                or cycle.get("verdict")
+                                or cycle.get("status")
+                            ),
+                        )
+                    )
+            bead = _str(run.get("bead_id"))
+            rounds = max(0, _int(run.get("review_rounds")))
+            run_rounds[bead] += rounds
+            if (cost := duration(_dict(run.get("phase_costs_usd")).get("review"))) is not None:
+                review_cost += cost
+                priced_beads.add(bead)
+            else:
+                unpriced_rounds += rounds
+        for entry in _list(report.get("visual_history")):
+            item = _dict(entry)
+            if tree := _str(item.get("tree_sha")):
+                visual.append(
+                    (f"{repos.get(slug) or slug}/{tree}", "visual", _str(item.get("verdict")))
+                )
+        rounds_by_bead = defaultdict(set)
+        for entry in _list(report.get("review_history")):
+            review = _dict(entry)
+            number = _int(review.get("round_num", review.get("round")))
+            if number > 0:
+                rounds_by_bead[_str(review.get("bead_id"))].add(
+                    (
+                        number,
+                        _str(
+                            review.get("attempt_id")
+                            or review.get("run_id")
+                            or review.get("head_sha")
+                            or review.get("ts_utc")
+                        ),
+                    )
+                )
+        review_rounds += sum(
+            max(len(rounds_by_bead[bead]), run_rounds[bead])
+            for bead in rounds_by_bead.keys() | run_rounds.keys()
+        )
+        unpriced_rounds += sum(
+            len(rounds)
+            for bead, rounds in rounds_by_bead.items()
+            if bead not in priced_beads and not run_rounds[bead]
+        )
+    economy["litellm_reconciliation"] = reconciliation
+    economy.update({key: dict(totals) for key, totals in cost_breakdown.items() if totals})
+    checks = [row["within_5_pct"] for row in reconciliation.values()]
+    economy["litellm_reconciliation_ok"] = (
+        False if False in checks else True if checks and all(checks) else None
+    )
+    if (
+        review_rounds
+        and not unpriced_rounds
+        and all(
+            report
+            and not report.get("attempts_truncated")
+            and not report.get("review_history_truncated")
+            for report in reports.values()
+        )
+    ):
+        economy["review_cost_per_round_usd"] = review_cost / review_rounds
+    audited = (
+        bool(model_counts)
+        and None not in model_counts
+        and all(report and not report.get("attempts_truncated") for report in reports.values())
+    )
+    retired = sum(count for count in model_counts if count is not None)
+    governance = result["scorecard"]["governance"]
+    observed = result["governance"]
+    if audited or retired:
+        governance["retired_model_calls"] = retired
+    if retired:
+        governance["a4_config_pct"] = 0.0
+    flaky, measured = flaky_trees(visual)
+    flaky_ci, ci_n = flaky_trees(ci_cycles)
+    observed.update(
+        retired_model_usage_complete=audited,
+        retired_model_alert=bool(retired or governance["retired_model_calls"]),
+        flaky_visual_pct=_pct(flaky, measured),
+        flaky_visual_n=measured,
+        flaky_visual_alert=bool(measured and flaky / measured >= 0.05),
+    )
+    _record_ci_flakiness(observed, "drain", flaky_ci, ci_n)
+
+
+def _phase2_cash_and_acceptance(
+    result: dict[str, Any],
+    sources: dict[str, dict[str, Any]],
+    reports: dict[str, dict[str, Any]],
+    snapshots: Sequence[GitHubRepoSnapshot],
+    prs: dict[tuple[str, int], GitHubPullRequest],
+    generated: set[tuple[str, int]],
+    by_pr: dict[tuple[str, int], list[dict[str, Any]]],
+    ci: dict[tuple[str, int], float],
+    allocation_complete: bool,
+    start: dt.datetime,
+    now: dt.datetime,
+    human_cost_delta: float,
+    github_complete: bool,
+) -> None:
+    economy = result["economics"]
+    score = result["scorecard"]["economics"]
+    inputs = [_dict(source.get("economics")) for source in sources.values()]
+    old_ci = _sum_numbers(inputs, "c_ci_usd") or 0.0
+    new_ci = economy["priced_ci_usd"] if economy["ci_cost_complete"] else None
+    delta = new_ci - old_ci if new_ci is not None else 0.0
+    economy["c_ci_usd"] = new_ci
+    cash = _sum_numbers(inputs, "c_direct_usd", require_complete=True)
+    if cash is not None:
+        cash += delta
+    elif new_ci:
+        cash = (_num(economy["c_direct_usd"]) or 0.0) + delta
+    economy["c_direct_usd"] = cash
+    estimates = [_dict(row.get("c_total_estimate")) for row in inputs]
+    estimates_out = {}
+    for key, factor in (("low_usd", 0.6), ("base_usd", 1.0), ("high_usd", 1.5)):
+        if (total := _sum_numbers(estimates, key, require_complete=True)) is not None:
+            estimates_out[key] = total + delta + human_cost_delta * factor
+    economy["c_total_estimate"] = estimates_out
+    shipments = _num(economy["shipped_outcomes"])
+    convoys = _num(economy["shipped_convoys"])
+    points = _sum_numbers(inputs, "weighted_outcome_points", require_complete=True)
+    if cash is not None:
+        score["c_direct_per_outcome_usd"] = cash / shipments if shipments else None
+        score["c_direct_per_convoy_usd"] = cash / convoys if convoys else None
+        economy["c_direct_per_outcome_point_usd"] = cash / points if points else None
+    if shipments and "base_usd" in estimates_out:
+        score["c_total_est_per_outcome_usd"] = estimates_out["base_usd"] / shipments
+
+    merged = closed = stale = 0
+    merged_cash = terminal_cash = 0.0
+    count_complete = github_complete and all(
+        snapshot.open_pull_requests is not None
+        and not {"pull_requests", "open_pull_requests"} & set(snapshot.incomplete_sections)
+        for snapshot in snapshots
+    )
+    dollar_complete = (
+        count_complete
+        and allocation_complete
+        and bool(reports)
+        and all(
+            report
+            and not (
+                report.get("attempts_truncated") or report.get("prior_cost_attempts_truncated")
+            )
+            for report in reports.values()
+        )
+    )
+    ci_since = {snapshot.repo_slug: snapshot.action_runs_since or start for snapshot in snapshots}
+    for ref in generated:
+        pr = prs[ref]
+        shipped_at = _parse_ts(pr.merged_at or "")
+        closed_at = _parse_ts(pr.closed_at)
+        last_activity = _parse_ts(pr.updated_at) or _parse_ts(pr.created_at)
+        if shipped_at and start <= shipped_at <= now:
+            merged += 1
+        elif not shipped_at and closed_at and start <= closed_at <= now:
+            closed += 1
+        elif (
+            not shipped_at
+            and not closed_at
+            and pr.data.get("draft") is True
+            and last_activity
+            and last_activity < now - dt.timedelta(days=7)
+        ):
+            stale += 1
+            continue
+        else:
+            continue
+        labels = {
+            _str(_dict(label).get("name") or label).lower()
+            for label in _list(pr.data.get("labels"))
+        }
+        runs = by_pr.get(ref, ())
+        if "superseded" in labels or any(run.get("outcome") == "superseded" for run in runs):
+            continue
+        earliest_ci = ci_since[ref[0]]
+        opened = _parse_ts(pr.created_at)
+        if opened is None or opened < earliest_ci:
+            dollar_complete = False
+        if not runs and (ref not in ci or github_cohort(pr) != "agent_bb"):
+            dollar_complete = False
+        dollars = ci.get(ref, 0.0)
+        for run in runs:
+            at = _parse_ts(_str(run.get("ts_utc")))
+            llm = duration(run.get("c_llm_usd"))
+            exact = duration(run.get("exact_cost_usd"))
+            # Older workspace payloads used zero for missing spend.
+            if llm == 0 and exact is None and duration(run.get("cost_usd")) is None:
+                llm = None
+            if llm is None and at is not None and at < start:
+                llm = exact
+            infra = duration(run.get("c_infra_usd"))
+            wall = duration(run.get("wall_s")) or 0.0
+            if (
+                at is None
+                or (at - earliest_ci).total_seconds() < wall
+                or llm is None
+                or infra is None
+            ):
+                dollar_complete = False
+                continue
+            dollars += llm + infra
+        terminal_cash += dollars
+        if shipped_at:
+            merged_cash += dollars
+    yield_data = acceptance_yield(
+        merged,
+        closed,
+        stale,
+        merged_cash if dollar_complete else None,
+        terminal_cash if dollar_complete else None,
+    )
+    if not count_complete:
+        yield_data["count_pct"] = None
+    economy["generated_work_acceptance"] = {
+        **yield_data,
+        "count_complete": count_complete,
+        "cost_complete": dollar_complete,
+    }
+
+
+def _apply_phase2(
+    result: dict[str, Any],
+    sources: dict[str, dict[str, Any]],
+    snapshots: Sequence[GitHubRepoSnapshot],
+    repos: dict[str, str],
+    rates: dict[str, float],
+    now: dt.datetime,
+    human_rate: float,
+    *,
+    github_complete: bool = True,
+) -> None:
+    reports = {
+        slug: _dict(_dict(source.get("economics")).get("phase2_evidence"))
+        for slug, source in sources.items()
+    }
+    if not any(reports.values()) and not snapshots:
+        return
+    result["governance"] = {}
+    _phase2_drain_rollup(result, reports, repos)
+    start = now - dt.timedelta(days=result["window_days"])
+    prs: dict[tuple[str, int], GitHubPullRequest] = {}
+    by_sha = {}
+    for snapshot in snapshots:
+        repo = snapshot.repo_slug
+        for pr in (*(snapshot.open_pull_requests or ()), *snapshot.pull_requests):
+            ref = repo, pr.number
+            prs[ref] = pr
+            if pr.merge_commit_sha:
+                by_sha[repo, pr.merge_commit_sha] = ref
+    rows: dict[tuple[str, int], list[dict[str, Any]]] = defaultdict(list)
+    refs_by_bead: dict[tuple[str, str], set[tuple[str, int]]] = defaultdict(set)
+    runs_by_bead = defaultdict(list)
+    runs_by_pr = defaultdict(list)
+    history_by_bead = defaultdict(lambda: defaultdict(list))
+    unassigned = []
+    for row in result["outcomes"]:
+        slug = row["workspace_slug"]
+        repo = _str(row.get("repo_slug")).lower() or repos.get(slug, "")
+        if ref := _pr_ref(row, repo) or by_sha.get((repo, _str(row.get("merge_sha")))):
+            rows[ref].append(row)
+            refs_by_bead[slug, _str(row.get("bead_id"))].add(ref)
+    seen_runs: dict[tuple[str, str], str] = {}
+    for slug, report in reports.items():
+        repo = repos.get(slug, "")
+        reported_attempts = _list(report.get("attempts"))
+        for raw in reported_attempts:
+            run = _dict(raw)
+            runs_by_bead[slug, _str(run.get("bead_id"))].append(run)
+        for raw in chain(reported_attempts, _list(report.get("prior_cost_attempts"))):
+            run = _dict(raw)
+            bead = _str(run.get("bead_id"))
+            key = slug, bead
+            ref = _pr_ref(run, repo) or by_sha.get((repo, _str(run.get("merge_sha"))))
+            # Mirrored state from another workspace may contain the same attempt.
+            identity = (repo or (ref[0] if ref else slug), json.dumps(run, sort_keys=True))
+            if seen_runs.setdefault(identity, slug) != slug:
+                continue
+            if ref:
+                runs_by_pr[ref].append(run)
+                refs_by_bead[key].add(ref)
+            else:
+                unassigned.append((key, run))
+        for kind in ("review", "visual"):
+            for value in _list(report.get(f"{kind}_history")):
+                item = _dict(value)
+                history_by_bead[slug, _str(item.get("bead_id"))][kind].append(item)
+    for key, run in unassigned:
+        refs = refs_by_bead[key]
+        if key[1] and len(refs) == 1:
+            runs_by_pr[next(iter(refs))].append(run)
+    truncated_workspaces = {
+        slug for slug, report in reports.items() if report.get("attempts_truncated")
+    }
+    truncated_repos = {repos.get(slug, "") for slug in truncated_workspaces}
+    incomplete_attempt_prs = {
+        ref
+        for (slug, _), refs in refs_by_bead.items()
+        if slug in truncated_workspaces
+        for ref in refs
+    } | {ref for ref in prs if ref[0] in truncated_repos}
+    for row in result["outcomes"]:
+        key = row["workspace_slug"], _str(row.get("bead_id"))
+        _phase2_drain_details(row, runs_by_bead[key], history_by_bead[key])
+    card = result["scorecard"]
+    if any("GATE_RELAXED" in gate_flags(row.get("gate_flags")) for row in result["outcomes"]):
+        card["autonomy"]["gate_relaxed"] = True
+    if not snapshots:
+        return
+    generated = {
+        ref
+        for ref, pr in prs.items()
+        if github_cohort(pr) != "human"
+        or runs_by_pr[ref]
+        or any(row.get("autonomy_level") for row in rows[ref])
+    }
+    ci, lifetime_ci, allocation_complete = _phase2_ci_and_governance(
+        result,
+        snapshots,
+        generated,
+        rates,
+        start,
+        now,
+        github_complete,
+    )
+    released, deployed = _phase2_dora(result, snapshots, generated, now, github_complete)
+    for ref, at in deployed.items():
+        for row in rows[ref]:
+            row["deployed_ts"] = at.isoformat()
+    human_delta = _apply_pr_outcomes(
+        result,
+        prs,
+        generated,
+        rows,
+        runs_by_pr,
+        released,
+        ci,
+        start,
+        now,
+        human_rate,
+        sum(
+            max(0, _int(_dict(source.get("metric_weights")).get("autonomy.tar_pct")))
+            for source in sources.values()
+        ),
+        incomplete_attempt_prs=incomplete_attempt_prs,
+    )
+    _phase2_cash_and_acceptance(
+        result,
+        sources,
+        reports,
+        snapshots,
+        prs,
+        generated,
+        runs_by_pr,
+        lifetime_ci,
+        allocation_complete,
+        start,
+        now,
+        human_delta,
+        github_complete,
+    )
+
+
+def _apply_pr_outcomes(
+    result: dict[str, Any],
+    prs: dict[tuple[str, int], GitHubPullRequest],
+    generated: set[tuple[str, int]],
+    rows: dict[tuple[str, int], list[dict[str, Any]]],
+    runs: dict[tuple[str, int], list[dict[str, Any]]],
+    released: dict[tuple[str, int], dt.datetime],
+    ci: dict[tuple[str, int], float],
+    start: dt.datetime,
+    now: dt.datetime,
+    human_rate: float,
+    factory_shipped: int,
+    *,
+    incomplete_attempt_prs: set[tuple[str, int]],
+) -> float:
+    card = result["scorecard"]
+    economy = result["economics"]
+    autonomy = card["autonomy"]
+    ladder = autonomy["ladder"]
+    stages = defaultdict(list)
+    intervals = defaultdict(list)
+    categories: Counter[str] = Counter()
+    human_delta = processing = delivery = 0.0
+    exact_n = efficiency_n = 0
+    audited = 0
+    lead_times = []
+    for ref, pr in prs.items():
+        merged = _parse_ts(pr.merged_at or "")
+        closed = _parse_ts(pr.closed_at)
+        end = min(merged or closed or now, now)
+        old_rows = rows[ref]
+        # An old context with no in-window activity does not enter the fleet cohort.
+        if end < start:
+            continue
+        actions = github_steering(ref[0], pr, _parse_ts(pr.created_at) or start, end)
+        window_actions = tuple(action for action in actions if action.at >= start)
+        overrides = tuple(
+            action
+            for action in actions
+            if action.event.kind in ("manual_merge", "override")
+            or action.category == "GATE_OVERRIDE"
+        )
+        if ref in generated:
+            categories.update(action.category for action in window_actions)
+            if not overrides and any(
+                run.get("human_override") is True
+                and (at := _parse_ts(_str(run.get("ts_utc")))) is not None
+                and start <= at <= now
+                for run in runs[ref]
+            ):
+                categories["HUMAN_OVERRIDE"] += 1
+            for name, samples in human_response_samples(
+                pr,
+                (action.at for action in actions if action.event.kind == "retry"),
+                (action.at for action in actions if action.category == "PRODUCTIVE_SPEC"),
+                start,
+                end,
+            ).items():
+                intervals[name].extend(samples)
+        if not merged or not old_rows:
+            if ref in generated:
+                human_delta += human_event_minutes(action.event for action in window_actions)
+            continue
+        lead = next((row for row in old_rows if row.get("autonomy_level")), old_rows[0])
+        old_override = lead.get("autonomy_level") == "L3"
+        attempts = sorted(runs[ref], key=lambda run: _str(run.get("ts_utc")))
+        attempts_complete = ref not in incomplete_attempt_prs
+        for row in old_rows:
+            previous = _str(row.get("autonomy_level"))
+            if previous:
+                level, subtype, source = exact_autonomy(
+                    previous, pr, attempts, actions, attempts_complete=attempts_complete
+                )
+                audited += source == "exact"
+                if previous in ladder and previous != level:
+                    ladder[previous] = max(0, ladder[previous] - 1)
+                    ladder[level] += 1
+                row.update(
+                    autonomy_level=level,
+                    autonomy_source=source,
+                    l2_subtype=subtype if level == "L2" else "",
+                    l3_subtype=subtype if level == "L3" else "",
+                )
+            row.update(pr_number=pr.number, pr_created_ts=pr.created_at, merged_ts=pr.merged_at)
+            if pr.merge_commit_sha:
+                row["merge_sha"] = pr.merge_commit_sha
+            if ref in released:
+                row["released_ts"] = released[ref].isoformat()
+            created = _parse_ts(_str(row.get("created_ts")))
+            if created and created <= merged <= now:
+                timings = _list(row.get("stage_timings")).copy()
+                for index, value in enumerate(timings):
+                    stage = _dict(value)
+                    if stage.get("stage_name") == "bead_lead_time":
+                        seconds = (merged - created).total_seconds()
+                        timings[index] = {**stage, "duration_s": seconds, "source": "timeline"}
+                        row["stage_timings"] = timings
+                        lead_times.append(seconds)
+                        break
+            if row is not lead:
+                continue
+            if ref in ci:
+                row["c_ci_usd"] = ci[ref]
+                row["c_direct_usd"] = (_num(row.get("c_direct_usd")) or 0.0) + ci[ref]
+            if attempts or ref in released:
+                timings, reconciliation = exact_funnel(
+                    row, attempts, pr, released.get(ref), attempts_complete=attempts_complete
+                )
+                row["stage_timings"] = [
+                    *_list(row.get("stage_timings")),
+                    *(stage.to_dict() for stage in timings),
+                ]
+                row["funnel_reconciliation"] = reconciliation
+                for stage in timings:
+                    if stage.source != "partial":
+                        stages[stage.stage_name].append(stage)
+                exact_n += reconciliation["reconciled"]
+                if (active := _num(reconciliation["processing_s"])) is not None:
+                    processing += active
+                    delivery += reconciliation["delivery_s"]
+                    efficiency_n += 1
+
+        # Keep locally estimated retries/overrides when the matching GitHub
+        # events are unavailable. A single observable action is charged once.
+        old = _num(lead.get("h_proxy_min")) or 0.0
+        prior_override = 15.0 if old_override else 0.0
+        retries = any(action.event.kind == "retry" for action in window_actions)
+        manual = any(action.at >= start for action in overrides)
+        fallback = (0.0 if retries else max(0.0, old - prior_override)) + (
+            0.0 if manual else min(old, prior_override)
+        )
+        minutes = fallback + human_event_minutes(action.event for action in window_actions)
+        human_delta += minutes - old
+        lead["h_proxy_min"] = minutes
+
+    denominator = max(factory_shipped, sum(ladder.values()))
+    total = categories.total()
+    if generated:
+        result["steering"] = {
+            "productive_spec": categories["PRODUCTIVE_SPEC"],
+            "friction_retry": categories["FRICTION_RETRY"],
+            "friction_other": total - categories["PRODUCTIVE_SPEC"] - categories["FRICTION_RETRY"],
+            "factory_shipped": denominator,
+            "exact_ladder_outcomes": audited,
+            "dprr_pct": _pct(ladder["L1"], denominator - ladder["L0"]),
+        }
+        autonomy.update(
+            hspao=total / denominator if denominator else None,
+            tar_pct=_pct(ladder["L0"] + ladder["L1"], denominator),
+            ftar_pct=_pct(ladder["L0"], denominator),
+            spec_clarity_debt_pct=_pct(categories["PRODUCTIVE_SPEC"], total),
+        )
+        result["human_response_latency"] = {
+            name: _stage(name, intervals[name], source="timeline").to_dict()
+            for name in ("human_retry", "needs_owner")
+        }
+        card["capacity"]["human_retry_p50_s"] = result["human_response_latency"]["human_retry"][
+            "p50_s"
+        ]
+    minutes = (_num(economy.get("h_proxy_min")) or 0.0) + human_delta
+    shipments = _num(economy.get("shipped_outcomes"))
+    economy["h_proxy_min"] = minutes
+    if shipments:
+        card["economics"]["h_proxy_min_per_outcome"] = minutes / shipments
+    if lead_times and len(lead_times) == card["speed"]["n"] and not result["details_truncated"]:
+        summary = _stage("bead_lead_time", lead_times, source="timeline")
+        for index, stage in enumerate(result["stage_funnel"]):
+            if stage.get("stage_name") == "bead_lead_time":
+                result["stage_funnel"][index] = summary.to_dict()
+                break
+        card["speed"].update(
+            bead_lead_p50_s=summary.p50_s,
+            bead_lead_p90_s=summary.p90_s,
+            bead_lead_p95_s=summary.p95_s,
+        )
+    for name in FUNNEL_STAGES:
+        timings = stages[name]
+        if timings:
+            sources = {timing.source for timing in timings}
+            result["stage_funnel"].append(
+                _stage(
+                    name,
+                    (timing.duration_s for timing in timings if timing.duration_s is not None),
+                    source=next(iter(sources)) if len(sources) == 1 else "mixed",
+                ).to_dict()
+            )
+    if stages and any(stages.values()):
+        result["exact_flow"] = {
+            "reconciled_n": exact_n,
+            "efficiency_n": efficiency_n,
+            "processing_s": processing,
+            "delivery_s": delivery,
+            "efficiency_pct": _pct(processing, delivery),
+        }
+        if efficiency_n and efficiency_n == card["speed"]["n"] and not result["details_truncated"]:
+            card["speed"]["flow_efficiency_pct"] = _pct(processing, delivery)
+            result["flow_efficiency"] = {"processing_s": processing, "delivery_s": delivery}
+    return human_delta * human_rate / 60
 
 
 def _aggregate_outcomes(parts: list[tuple[str, str, dict[str, Any]]]) -> dict[str, Any]:
@@ -1095,8 +2231,19 @@ class FleetAggregator:
         opener: Callable[..., Any] | None = None,
         clock: Callable[[], float] | None = None,
         host_sampler: Callable[[], HostTelemetrySnapshot] | None = None,
+        github_collector: FleetGitHubCollector | None = None,
+        runson_rates: Mapping[str, float] | None = None,
+        human_hourly_rate_usd: float = DEFAULT_HUMAN_HOURLY_RATE_USD,
     ) -> None:
         self._host_sampler = host_sampler
+        self.github_collector = github_collector
+        self.github_repositories: tuple[str, ...] = ()
+        self.human_hourly_rate_usd = human_hourly_rate_usd
+        self._runson_rates = dict(DEFAULT_RUNSON_RATES)
+        for label, rate in (runson_rates or {}).items():
+            if (valid_rate := duration(rate)) is None:
+                raise ValueError("RunsOn rates must be finite and nonnegative")
+            self._runson_rates[label] = valid_rate
         self._targets_provider = targets_provider
         self._coder_url = coder_url
         self._token_provider = token_provider
@@ -1436,6 +2583,16 @@ class FleetAggregator:
                     lambda target, status, error: (self._scrub(target.slug, token), status, {}),
                 )
                 data = _aggregate_outcomes(parts)
+                target_repos = {
+                    self._scrub(target.slug, token): target.repo_slug.lower()
+                    for target in targets
+                    if target.repo_slug
+                }
+                try:
+                    self._enrich_outcomes(parts, data, target_repos)
+                except (TypeError, ValueError, OverflowError, KeyError, RecursionError):
+                    data = _aggregate_outcomes(parts)
+                    data["phase2_error"] = "Phase 2 evidence could not be evaluated"
                 if discovery_error:
                     data["discovery_error"] = "Workspace discovery is incomplete"
             except Exception:
@@ -1443,6 +2600,54 @@ class FleetAggregator:
                 data["error"] = "Fleet outcomes collection failed"
             self._cached_outcomes = (time.monotonic(), data)
             return data
+
+    def _enrich_outcomes(
+        self,
+        parts: list[tuple[str, str, dict[str, Any]]],
+        data: dict[str, Any],
+        target_repos: dict[str, str],
+    ) -> None:
+        sources = {slug: source for slug, status, source in parts if status == "available"}
+        if data.get("error"):
+            return
+        repos = {
+            slug: _str(source.get("repo_slug")).lower() or target_repos.get(slug, "")
+            for slug, source in sources.items()
+        }
+        overview = self._cached
+        if overview:
+            for workspace in overview.workspaces:
+                if workspace.slug in repos and not repos[workspace.slug]:
+                    repos[workspace.slug] = workspace.repo_slug.lower()
+        known = set(self.github_repositories) | set(repos.values()) | set(target_repos.values())
+        for row in data["outcomes"] + data["convoys"]:
+            if repo := _str(row.get("repo_slug")).lower():
+                known.add(repo)
+                slug = row["workspace_slug"]
+                repos[slug] = repos.get(slug) or repo
+            if ref := _pr_ref(row, ""):
+                known.add(ref[0])
+        snapshots = []
+        if self.github_collector is not None:
+            for repo in sorted(known - {""}):
+                with suppress(GitHubCollectionError):
+                    if snapshot := self.github_collector.get_snapshot(repo):
+                        snapshots.append(snapshot)
+        if not sources and snapshots:
+            _aggregate_outcomes_economics(data, [], [])
+            data["scorecard"]["autonomy"]["ladder"] = dict.fromkeys(
+                ("L0", "L1", "L2", "L3", "L4"), 0
+            )
+        _apply_phase2(
+            data,
+            sources,
+            snapshots,
+            repos,
+            self._runson_rates,
+            dt.datetime.now(dt.UTC),
+            self.human_hourly_rate_usd,
+            github_complete={snapshot.repo_slug for snapshot in snapshots} >= (known - {""}),
+        )
 
     def get_overview(self, *, force_refresh: bool = False) -> FleetOverviewSnapshot:
         with self._lock:

@@ -11,9 +11,10 @@ import tomllib
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from fnmatch import fnmatchcase
 from pathlib import Path
 from statistics import quantiles
-from typing import Literal
+from typing import Any, Literal
 
 from factory_dashboard.analytics import EPIC_TYPES, _dep_edges
 from factory_dashboard.drain_reader import (
@@ -31,7 +32,15 @@ from factory_dashboard.drain_reader import (
     _text,
     _timestamp,
 )
+from factory_dashboard.fleet_github import (
+    GitHubPullRequest,
+    GitHubRepoSnapshot,
+    _comment,
+    _record,
+)
 from factory_dashboard.models import ConfigCompliance, DraftPolishEntry, _Serializable
+from factory_dashboard.outcomes_econ import HumanEvent
+from factory_dashboard.outcomes_flow import duration, timeline
 from factory_dashboard.pr_reviews import _parse_review, validate_bead_id
 
 type AutonomyLevel = Literal["L0", "L1", "L2", "L3", "L4"]
@@ -39,6 +48,36 @@ type AutonomyLevel = Literal["L0", "L1", "L2", "L3", "L4"]
 _FACTORY_LINES = frozenset({"factory-ready", "pursuits-code", "amco-followup"})
 _MANUAL_LINES = frozenset({"ops-manual", "pursuits-manual"})
 _LADDER: tuple[AutonomyLevel, ...] = ("L0", "L1", "L2", "L3", "L4")
+_SPEC = re.compile(r"(?im)^\s*/clarify\b|\bowner contract clarification\s*:|\bPRODUCTIVE_SPEC\b")
+_BARE_RETRY = re.compile(r"(?m)^\s*/retry\b")
+_ACKNOWLEDGEMENT = re.compile(r"(?:lgtm|thanks|thank you|ack|\+1)[.! ]*", re.I)
+_GATE_OVERRIDE = re.compile(r"\b(?:gate[ _-](?:override|waived)|override[ _-]gate)\b", re.I)
+_PROTECTED_PREFIXES = (
+    ".github/",
+    ".gc/",
+    "automation/",
+    "infra/",
+    "scripts/db_baseline/",
+    ".rulesync/",
+    "ui/e2e/fixtures/",
+    ".beads/",
+)
+_CONFIG_PATTERNS = (
+    "scripts/check_migrations.py",
+    "scripts/gate_guard.py",
+    "scripts/migrations_apply.py",
+    ".bb-env-setup.sh",
+    ".pre-commit-config.yaml",
+    "rulesync.jsonc",
+    "scripts/squawk.toml",
+    "supabase/config.toml",
+    "ui/eslint.config.*",
+    "ui/tsconfig*.json",
+    "ui/vitest.config.*",
+    "ui/playwright.config.*",
+    ".mergify.yml",
+    "pyproject.toml",
+)
 _DRAFT_OUTCOMES = {"draft", "drafted"}
 _EXTERNAL = {"external", "merged_external", "promoted_external"}
 _TAKEOVER = re.compile(
@@ -190,7 +229,9 @@ def _normalize_reason(value: object) -> str:
     return " ".join(_text(value).lower().replace("-", " ").replace("_", " ").split())
 
 
-def _promotion_signals(records: Sequence[JsonObject], reason: str) -> tuple[bool, bool, bool]:
+def _promotion_signals(
+    records: Sequence[Mapping[str, Any]], reason: str
+) -> tuple[bool, bool, bool]:
     takeover = bool(_TAKEOVER.search(reason))
     override = bool(_OVERRIDE.search(reason))
     nudge = bool(_NUDGE.search(reason))
@@ -971,3 +1012,385 @@ def audit_a4_gc_optimal(
             else None
         ),
     )
+
+
+@dataclass(frozen=True)
+class SteeringAction:
+    event: HumanEvent
+    at: dt.datetime
+    category: str
+
+
+def github_cohort(pr: GitHubPullRequest) -> str:
+    if pr.head_ref_name.startswith("bb/"):
+        return "agent_bb"
+    if pr.head_ref_name.startswith("hta/gc/") or any(commit.is_factory for commit in pr.commits):
+        return "agent_gc"
+    return "human"
+
+
+def _human_actor(actor: Mapping[str, Any]) -> bool:
+    login = _text(actor.get("login")).lower()
+    return bool(login) and login != "web-flow" and not _comment({"user": actor}).is_bot
+
+
+def github_steering(
+    repo: str, pr: GitHubPullRequest, start: dt.datetime, end: dt.datetime
+) -> tuple[SteeringAction, ...]:
+    actions: dict[str, SteeringAction] = {}
+
+    def add(
+        kind: Literal["retry", "label_nudge", "comment", "review", "manual_merge", "override"],
+        category: str,
+        at: dt.datetime,
+        key: object,
+        body: str = "",
+    ) -> None:
+        if start <= at <= end:
+            event_id = f"{repo}:{pr.number}:{key}"
+            actions.setdefault(
+                event_id, SteeringAction(HumanEvent(event_id, kind, body=body), at, category)
+            )
+
+    for comment in pr.human_comments:
+        body = _text(comment.data.get("body")).strip()
+        at = _timestamp(_text(comment.data.get("created_at")))
+        if not at or not body or _ACKNOWLEDGEMENT.fullmatch(body):
+            continue
+        key = ("comment", comment.data.get("id") or (at, body))
+        retry = bool(_BARE_RETRY.search(body))
+        if _SPEC.search(body):
+            add("retry" if retry else "comment", "PRODUCTIVE_SPEC", at, key, body)
+        elif retry:
+            add("retry", "FRICTION_RETRY", at, key, body)
+        elif _GATE_OVERRIDE.search(body):
+            add("override", "GATE_OVERRIDE", at, key, body)
+        else:
+            add("comment", "FRICTION_STEERING", at, key, body)
+    merge_actor = _record(pr.data.get("merged_by"))
+    if not merge_actor and pr.merged_by:
+        merge_actor = {"login": pr.merged_by}
+    for at, row in timeline(pr):
+        event = row.get("event")
+        actor = _record(row.get("actor") or row.get("user"))
+        if event == "merged" and not merge_actor:
+            merge_actor = actor
+        if not _human_actor(actor):
+            continue
+        key = (event, row.get("id") or at)
+        if event in ("labeled", "unlabeled"):
+            label = _text(_record(row.get("label")).get("name")).lower()
+            if event == "unlabeled" and label == "needs-owner":
+                add("label_nudge", "PRODUCTIVE_SPEC", at, key)
+            elif label in ("gate-override", "gate-relaxed", "waiver") and event == "labeled":
+                add("label_nudge", "GATE_OVERRIDE", at, key)
+            elif event == "labeled" and label in ("retry", "retry_infra_crash"):
+                add("label_nudge", "FRICTION_RETRY", at, key)
+            elif label in ("needs-retry", "external-blocker"):
+                add("label_nudge", "FRICTION_STEERING", at, key)
+        elif event == "reviewed":
+            body = _text(row.get("body"))
+            if _comment(row).is_bot or _comment({"body": body}).is_bot:
+                continue
+            state = _text(row.get("state")).lower()
+            if state in ("approved", "changes_requested") or (
+                body and not _ACKNOWLEDGEMENT.fullmatch(body.strip())
+            ):
+                add(
+                    "review",
+                    "PRODUCTIVE_SPEC" if _SPEC.search(body) else "FRICTION_STEERING",
+                    at,
+                    key,
+                    body,
+                )
+    if (merged := _timestamp(pr.merged_at or "")) and _human_actor(merge_actor):
+        add("manual_merge", "FRICTION_STEERING", merged, "merge")
+    return tuple(actions.values())
+
+
+def gate_flags(value: object) -> list[str]:
+    if isinstance(value, str):
+        value = value.split(",")
+    return (
+        [flag.strip() for flag in value if isinstance(flag, str) and flag.strip()]
+        if isinstance(value, (tuple, list))
+        else []
+    )
+
+
+def _automation_commit(data: Mapping[str, Any], pr: GitHubPullRequest) -> bool:
+    author = _record(data.get("author"))
+    if _comment({"user": author}).is_bot:
+        return True
+    parents = data.get("parents")
+    committer = _record(data.get("committer"))
+    message = _text(_record(data.get("commit")).get("message"))
+    base = _text(_record(pr.data.get("base")).get("ref"))
+    # A web-flow commit alone may be a human's edit from the GitHub UI.
+    return (
+        _text(committer.get("login")).lower() == "web-flow"
+        and isinstance(parents, list)
+        and len(parents) == 2
+        and bool(base and pr.head_ref_name)
+        and message.strip() == f"Merge branch '{base}' into {pr.head_ref_name}"
+    )
+
+
+def exact_autonomy(
+    provisional: str,
+    pr: GitHubPullRequest,
+    attempts: Sequence[Mapping[str, Any]],
+    actions: Sequence[SteeringAction],
+    *,
+    attempts_complete: bool = True,
+) -> tuple[str, str, str]:
+    """Apply proven interventions and keep earlier classifications where evidence ends."""
+    pushed = {
+        sha.lower()
+        for run in attempts
+        if isinstance(shas := run.get("pushed_shas"), list)
+        for sha in shas
+        if isinstance(sha, str) and sha
+    }
+    provenance_complete = (
+        attempts_complete
+        and bool(attempts)
+        and all(isinstance(run.get("pushed_shas"), list) for run in attempts)
+    )
+    known_commits = [commit for commit in pr.commits if _text(commit.data.get("sha"))]
+    complete_commits = bool(known_commits) and "commits" not in pr.incomplete_sections
+    if (
+        github_cohort(pr) == "agent_gc"
+        and provenance_complete
+        and any(
+            not _automation_commit(commit.data, pr)
+            and (not commit.is_factory or _text(commit.data.get("sha")).lower() not in pushed)
+            for commit in known_commits
+        )
+    ):
+        return "L4", "", "exact"
+    takeover, override, _ = _promotion_signals(attempts, "")
+    if provisional == "L4" or takeover:
+        return "L4", "", "coarse"
+
+    overridden = any(
+        run.get("gate_override") is True
+        or _GATE_OVERRIDE.search(_text(run.get("failure_reason")))
+        or any(_GATE_OVERRIDE.search(flag) for flag in gate_flags(run.get("gate_flags")))
+        for run in attempts
+    )
+    if overridden or any(action.category == "GATE_OVERRIDE" for action in actions):
+        return "L3", "L3-gate", "exact"
+    if any(action.event.kind == "manual_merge" for action in actions):
+        return "L3", "L3-merge", "exact"
+    if provisional == "L3" or override:
+        return "L3", "", "coarse"
+    if any(action.category == "FRICTION_RETRY" for action in actions):
+        return "L2", "L2-retry", "exact"
+    if any(action.category == "PRODUCTIVE_SPEC" for action in actions):
+        return "L2", "L2-spec", "exact"
+    if actions:
+        return "L2", "", "exact"
+    if provisional == "L2" or not (provenance_complete and complete_commits and pr.merged_by):
+        return provisional, "", "coarse"
+    promotions = {
+        run.get("promotion_source")
+        for run in attempts
+        if isinstance(run.get("promotion_source"), str)
+    }
+    if "polisher" in promotions or any(run.get("is_resume") is True for run in attempts):
+        return "L1", "", "exact"
+    if "builder" in promotions and pr.merged_by.lower().endswith("[bot]") and len(attempts) == 1:
+        return "L0", "", "exact"
+    return provisional, "", "coarse"
+
+
+def protected_touches(pr: GitHubPullRequest) -> tuple[str, ...]:
+    paths = {
+        _text(file.get(key)).strip().removeprefix("./")
+        for file in pr.files
+        for key in ("filename", "previous_filename")
+    }
+    return tuple(
+        sorted(
+            path
+            for path in paths
+            if path.startswith(_PROTECTED_PREFIXES)
+            or any(fnmatchcase(path, pat) for pat in _CONFIG_PATTERNS)
+        )
+    )
+
+
+def socket_verdict(pr: GitHubPullRequest, snapshot: GitHubRepoSnapshot) -> bool | None:
+    checks = snapshot.socket_security_checks
+    # Prefer the merge commit checks when present. Distinct check names can
+    # report independent verdicts, while reruns replace their earlier verdict.
+    for sha in (pr.merge_commit_sha, pr.head_sha):
+        latest: dict[str, Any] = {}
+        for entry in checks.get(sha.lower(), ()):
+            name = _text(entry.get("name"))
+            rank = (
+                _text(entry.get("completed_at") or entry.get("started_at")),
+                _integer(entry.get("id")) or 0,
+            )
+            if name not in latest or rank > latest[name][0]:
+                latest[name] = rank, entry.get("conclusion")
+        verdicts = [verdict for _, verdict in latest.values()]
+        if any(verdict in ("failure", "action_required", "timed_out") for verdict in verdicts):
+            return False
+        if verdicts and all(verdict == "success" for verdict in verdicts):
+            return True
+        if verdicts:
+            return None
+    return None
+
+
+@dataclass(frozen=True)
+class RuntimeJob:
+    label: str
+    runson: bool
+    duration_s: float | None
+    head_sha: str
+    pull_requests: tuple[int, ...]
+    at: dt.datetime
+
+
+def runtime_jobs(
+    snapshot: GitHubRepoSnapshot, start: dt.datetime, end: dt.datetime
+) -> Iterator[RuntimeJob]:
+    seen = set()
+    for run in snapshot.action_runs:
+        for job in run.jobs:
+            if job.get("status") != "completed" or job.get("conclusion") == "skipped":
+                continue
+            name = _text(job.get("runner_name"))
+            opened = _timestamp(_text(job.get("started_at")))
+            completed = _timestamp(_text(job.get("completed_at")))
+            if not name and (opened is None or job.get("conclusion") == "cancelled"):
+                continue
+            at = completed or _timestamp(_text(run.data.get("updated_at")))
+            if at is None or not start <= at <= end:
+                continue
+            labels = job.get("labels")
+            label = (
+                next((value for value in labels if _text(value).startswith("runs-on=")), "")
+                if isinstance(labels, list)
+                else ""
+            )
+            seconds = (
+                duration((completed - opened).total_seconds()) if completed and opened else None
+            )
+            numbers = run.data.get("pull_requests", [])
+            pr_numbers = (
+                tuple(
+                    number
+                    for row in numbers
+                    if (number := _integer(_record(row).get("number"))) is not None
+                )
+                if isinstance(numbers, list)
+                else ()
+            )
+            job_id = _integer(job.get("id"))
+            if job_id is not None:
+                if job_id in seen:
+                    continue
+                seen.add(job_id)
+            yield RuntimeJob(
+                label,
+                bool(label) and name.startswith("runs-on--"),
+                seconds,
+                _text(job.get("head_sha") or run.data.get("head_sha")),
+                pr_numbers,
+                at,
+            )
+
+
+def flaky_trees(observations: Iterable[tuple[str, str, str]]) -> tuple[int, int]:
+    checks: dict[tuple[str, str], list[bool]] = defaultdict(list)
+    for tree, check, result in observations:
+        verdict = result.lower()
+        if tree and verdict in ("pass", "success", "fail", "failure"):
+            checks[tree, check].append(verdict in ("pass", "success"))
+    repeats = [results for results in checks.values() if len(results) > 1]
+    return sum(any(results) and not all(results) for results in repeats), len(repeats)
+
+
+def ci_tree_observations(
+    snapshot: GitHubRepoSnapshot, start: dt.datetime, end: dt.datetime
+) -> Iterator[tuple[str, str, str]]:
+    trees = {}
+    for pr in snapshot.pull_requests:
+        for commit in pr.commits:
+            inner = _record(commit.data.get("commit"))
+            if (tree := _text(_record(inner.get("tree")).get("sha"))) and (
+                sha := _text(commit.data.get("sha"))
+            ):
+                trees[sha] = tree
+    for run in snapshot.action_runs:
+        sha = _text(run.data.get("head_sha"))
+        tree = _text(
+            run.data.get("tree_sha") or _record(run.data.get("head_commit")).get("tree_id")
+        ) or trees.get(sha, "")
+        workflow = _text(
+            run.data.get("path") or run.data.get("name") or str(run.data.get("workflow_id", ""))
+        )
+        if not tree or not workflow:
+            continue
+        attempt_jobs = set()
+        for job in run.jobs:
+            at = _timestamp(_text(job.get("completed_at")))
+            name = _text(job.get("name"))
+            if at and start <= at <= end and name:
+                identity = _integer(job.get("id"))
+                if identity is not None and identity in attempt_jobs:
+                    continue
+                attempt_jobs.add(identity)
+                yield tree, f"{workflow}/{name}", _text(job.get("conclusion"))
+        if (
+            not attempt_jobs
+            and (at := _timestamp(_text(run.data.get("updated_at"))))
+            and start <= at <= end
+        ):
+            yield tree, workflow, _text(run.data.get("conclusion"))
+
+
+def retired_invocations(models: object) -> int | None:
+    if not isinstance(models, (list, dict)) or not _valid_model_usage(models):
+        return None
+    if isinstance(models, list):
+        return sum(
+            retired_invocations(model) or 0
+            if isinstance(model, (list, dict))
+            else _retired_models(model)
+            for model in models
+        )
+    if all(type(count) is int for count in models.values()):
+        return sum(count for model, count in models.items() if _retired_models(model))
+    return _retired_models(models)
+
+
+def read_outcome_history(
+    state_dir: Path, filename: str, start: dt.datetime, end: dt.datetime, bead_ids: Iterable[str]
+) -> Iterator[JsonObject]:
+    # Accept both repo-wide history streams and streams in reviews/<bead>.
+    directories = [(state_dir, "")]
+    for bead in set(bead_ids):
+        try:
+            directories.append((state_dir / "reviews" / validate_bead_id(bead), bead))
+        except ValueError:
+            continue
+    for directory, bead in directories:
+        try:
+            with _open_directory(directory) as fd, _open_file(fd, filename) as stream:
+                for raw in stream:
+                    row = _decode_object(raw)
+                    if row is None:
+                        continue
+                    key = _text(row.get("bead_id")) or bead
+                    at = _timestamp(
+                        _text(row.get("ts_utc") or row.get("created_at") or row.get("end_ts"))
+                    )
+                    if key and (not bead or key == bead) and at and start <= at <= end:
+                        yield {**row, "bead_id": key, "ts_utc": at.isoformat()}
+        except OSError:
+            continue

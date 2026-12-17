@@ -7,23 +7,31 @@ only accepted outcomes earn throughput or a manual-hours baseline.
 
 from __future__ import annotations
 
+import hashlib
+import http.client
+import json
 import math
 import re
+import time
+import urllib.request
 from collections import Counter, defaultdict
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
-from datetime import date
+from datetime import date, datetime, timedelta
 from typing import Literal
+from urllib.parse import urlencode
 
 from factory_dashboard.analytics import (
     BeadsIndex,
     JsonObject,
     _number,
+    _parse_ts,
     _text,
     _to_run,
     attribute_costs,
 )
 from factory_dashboard.models import DEFAULT_HUMAN_HOURLY_RATE_USD, INVESTMENT_LABELS, ReviewSummary
+from factory_dashboard.outcomes_flow import duration
 
 type InvestmentBucket = Literal["feature", "bug", "debt", "ktlo", "unclassified"]
 type EffortTier = Literal["XS", "S", "M", "L", "XL"]
@@ -42,6 +50,14 @@ type HumanEventKind = Literal[
 ]
 
 BEAD_FRAGMENTATION_WARNING = "BEAD_FRAGMENTATION_WARNING"
+DEFAULT_RUNSON_RATES: Mapping[str, float] = {
+    "2cpu": 0.085,
+    "4cpu": 0.17,
+    "8cpu": 0.34,
+    "16cpu": 0.68,
+    "fallback": 0.085,
+}
+_RUNSON_CPU = re.compile(r"(?:^|[=/])([0-9]+cpu)(?=$|[-/])", re.I)
 UNCLASSIFIED_INVESTMENT_WARNING = "UNCLASSIFIED_INVESTMENT_WARNING"
 INVESTMENT_BUCKETS: tuple[InvestmentBucket, ...] = (
     "feature",
@@ -163,6 +179,167 @@ class CIJob:
     runner_label: str
     duration_s: float
     outcome_id: str = ""
+
+
+def runson_job_cost(label: str, duration_s: float, rates: Mapping[str, float]) -> float:
+    runner = next(
+        (part.removeprefix("runner=") for part in label.split("/") if part.startswith("runner=")),
+        label,
+    )
+    tier = _RUNSON_CPU.search(runner)
+    hourly = rates.get(label, rates.get(runner))
+    if hourly is None and tier:
+        hourly = rates.get(tier[1].lower())
+    if hourly is None:
+        hourly = rates["fallback"]
+    return max(60, duration_s + 35) / 3600 * hourly
+
+
+def read_litellm_window_spend(
+    base_url: str, api_key: str, start: datetime, end: datetime
+) -> dict[str, object] | None:
+    """Read a complete, key-scoped LiteLLM spend-log window when available."""
+    if not base_url or not api_key or start >= end:
+        return None
+    if any(not 0x20 <= ord(char) <= 0xFF or char == "\x7f" for char in api_key):
+        return None
+    key_hash = hashlib.sha256(api_key.encode()).hexdigest()
+    page_size = 500
+    max_pages = 10
+    limit_bytes = 4 * 1024 * 1024
+    deadline = time.monotonic() + 2.0
+    # Include older rows so an empty or retention-clipped response cannot
+    # attest to coverage. The API accepts whole seconds, so trim locally.
+    lower = (start - timedelta(days=1)).replace(microsecond=0)
+    upper = end.replace(microsecond=0) + timedelta(seconds=bool(end.microsecond))
+    params = {
+        "api_key": key_hash,
+        "start_date": lower.strftime("%Y-%m-%d %H:%M:%S"),
+        "end_date": upper.strftime("%Y-%m-%d %H:%M:%S"),
+        "page_size": page_size,
+        "sort_by": "startTime",
+        "sort_order": "asc",
+    }
+    seen: set[str] = set()
+    total = None
+    reaches_start = False
+    spend = 0.0
+    for page in range(1, max_pages + 1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        try:
+            query = urlencode(params | {"page": page})
+            request = urllib.request.Request(
+                f"{base_url.rstrip('/')}/spend/logs/v2?{query}",
+                headers={"Accept": "application/json"},
+            )
+            request.add_unredirected_header("Authorization", f"Bearer {api_key}")
+            with urllib.request.urlopen(request, timeout=remaining) as response:
+                body = response.read(limit_bytes + 1)
+            if len(body) > limit_bytes:
+                return None
+            payload = json.loads(body)
+        except (OSError, ValueError, RecursionError, http.client.HTTPException):
+            return None
+        if not isinstance(payload, dict) or payload.get("total_is_capped"):
+            return None
+        count = payload.get("total")
+        rows = payload.get("data")
+        if (
+            type(count) is not int
+            or not 0 < count <= page_size * max_pages
+            or (total is not None and count != total)
+            or payload.get("page") != page
+            or payload.get("page_size") != page_size
+            or not isinstance(rows, list)
+            or len(rows) != min(page_size, count - len(seen))
+        ):
+            return None
+        total = count
+        for row in rows:
+            if not isinstance(row, dict) or row.get("api_key") != key_hash:
+                return None
+            identity = _text(row.get("request_id"))
+            at = _parse_ts(_text(row.get("startTime")))
+            cost = duration(row.get("spend"))
+            if (
+                not identity
+                or identity in seen
+                or at is None
+                or not lower <= at <= upper
+                or cost is None
+            ):
+                return None
+            seen.add(identity)
+            reaches_start |= at <= start
+            if start <= at <= end:
+                spend += cost
+        if not reaches_start:
+            # The results are sorted oldest first.
+            return None
+        if len(seen) == total:
+            if not math.isfinite(spend):
+                return None
+            return {
+                "start_utc": start.isoformat(),
+                "end_utc": end.isoformat(),
+                "spend_usd": spend,
+                "complete": True,
+            }
+    return None
+
+
+def reconcile_llm_spend(
+    exact_cost_usd: float | None,
+    spend: Mapping[str, object],
+    start: datetime,
+    end: datetime,
+) -> tuple[float | None, bool | None]:
+    """Verify only a spend report that covers the same key and complete period."""
+    if exact_cost_usd is None or spend.get("complete") is not True:
+        return None, None
+    if (
+        _parse_ts(_text(spend.get("start_utc"))) != start
+        or _parse_ts(_text(spend.get("end_utc"))) != end
+    ):
+        return None, None
+    wallet = duration(spend.get("spend_usd"))
+    if wallet is None:
+        return None, None
+    if wallet == 0:
+        return (0.0, True) if exact_cost_usd == 0 else (None, False)
+    percent = 100 * abs(wallet - exact_cost_usd) / wallet
+    return percent, percent <= 5 or math.isclose(percent, 5, abs_tol=1e-9)
+
+
+def drain_attempt_costs(records: list[JsonObject]) -> list[float]:
+    """Reuse the Phase 1 concurrency sweep and prefer exact ct-33h costs."""
+    runs = [
+        _to_run({**record, "bead_id": _text(record.get("bead_id")) or " "}) for record in records
+    ]
+    costs, _ = attribute_costs([run for run in runs if run is not None])
+    return costs
+
+
+def acceptance_yield(
+    merged: int,
+    closed: int,
+    stale_drafts: int,
+    merged_cash: float | None,
+    terminal_cash: float | None,
+) -> dict[str, float | int | None]:
+    return {
+        "merged": merged,
+        "closed_unmerged": closed,
+        "stale_drafts": stale_drafts,
+        "count_pct": _pct(merged, merged + closed + stale_drafts),
+        "dollar_weighted_pct": _pct(merged_cash, terminal_cash)
+        if merged_cash is not None and terminal_cash is not None
+        else None,
+        "merged_c_direct_usd": merged_cash,
+        "terminal_c_direct_usd": terminal_cash,
+    }
 
 
 @dataclass(frozen=True)
@@ -430,6 +607,10 @@ def _human_minutes(events: Iterable[HumanEvent]) -> Iterable[tuple[HumanEvent, f
             day_minutes = interactive_by_day[event.day_utc]
             minutes *= min(1.0, 120 / day_minutes)
         yield event, minutes
+
+
+def human_event_minutes(events: Iterable[HumanEvent]) -> float:
+    return sum(minutes for _, minutes in _human_minutes(events))
 
 
 def _mix_percentages(counts: Counter[InvestmentBucket]) -> dict[InvestmentBucket, float | None]:

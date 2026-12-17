@@ -5,11 +5,18 @@ from __future__ import annotations
 import datetime as dt
 import math
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
 from itertools import pairwise
+from typing import Any
 
+from factory_dashboard.fleet_github import (
+    GitHubPullRequest,
+    GitHubRepoSnapshot,
+    _outcome_time,
+    _record,
+)
 from factory_dashboard.models import (
     ConvoyOutcomeRollup,
     DrainSnapshot,
@@ -214,16 +221,393 @@ def _percent(numerator: float, denominator: float) -> float | None:
     return 100 * numerator / denominator if denominator > 0 else None
 
 
-def _stage(name: str, values: Iterable[float]) -> StageTiming:
+def _stage(name: str, values: Iterable[float], *, source: str = "coarse") -> StageTiming:
     ordered = sorted(values)
     return StageTiming(
         stage_name=name,
-        source="coarse",
+        source=source,
         p50_s=_percentile(ordered, 0.50),
         p90_s=_percentile(ordered, 0.90),
         p95_s=_percentile(ordered, 0.95),
         n=len(ordered),
     )
+
+
+FUNNEL_PHASES = {
+    "build": ("build", "builder"),
+    "local_checks": ("local_checks", "local_check", "checks"),
+    "visual_qa": ("visual_qa", "visual"),
+    "r_lean_review": ("r_lean_review", "r_lean", "review"),
+    "ci_wait_and_fix": ("ci_wait_and_fix", "ci"),
+    "merge_queue": ("merge_queue",),
+}
+FUNNEL_STAGES = (
+    "queue_wait",
+    "build",
+    "local_checks",
+    "visual_qa",
+    "r_lean_review",
+    "draft_hold_wait",
+    "ci_wait_and_fix",
+    "merge_queue",
+    "merge_to_release",
+)
+
+
+def duration(value: object) -> float | None:
+    """Read a nonnegative finite measurement from an evidence record."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            seconds = float(value)
+        except OverflowError:
+            return None
+        if math.isfinite(seconds) and seconds >= 0:
+            return seconds
+    return None
+
+
+def _phase_seconds(phases: Mapping[str, object], names: Sequence[str]) -> float | None:
+    for name in names:
+        for key in (name, name + "_s"):
+            if (seconds := duration(phases.get(key))) is not None:
+                return seconds
+    return None
+
+
+def _ci_seconds(
+    attempt: Mapping[str, Any], phases: Mapping[str, Any]
+) -> tuple[float | None, float | None]:
+    wait = _phase_seconds(phases, ("ci_wait",))
+    fix = _phase_seconds(phases, ("ci_fix", "ci_fixer"))
+    total = _phase_seconds(phases, FUNNEL_PHASES["ci_wait_and_fix"])
+    cycles = attempt.get("ci_cycles")
+    if (type(cycles) is int and cycles == 0) or cycles == []:
+        return (total if total is not None else (wait or 0.0) + (fix or 0.0), fix or 0.0)
+    if isinstance(cycles, list) and cycles:
+        durations, waits, fixes = [], [], []
+        for value in cycles:
+            cycle = _record(value)
+            cycle_wait = duration(cycle.get("wait_s"))
+            cycle_fix = duration(cycle.get("fix_s"))
+            seconds = duration(cycle.get("duration_s"))
+            if seconds is None and cycle_wait is not None and cycle_fix is not None:
+                seconds = cycle_wait + cycle_fix
+            durations.append(seconds)
+            waits.append(cycle_wait)
+            fixes.append(cycle_fix)
+        if all(value is not None for value in durations) and total is None:
+            total = sum(value for value in durations if value is not None)
+        if all(value is not None for value in waits) and wait is None:
+            wait = sum(value for value in waits if value is not None)
+        if all(value is not None for value in fixes) and fix is None:
+            fix = sum(value for value in fixes if value is not None)
+    if total is None and wait is not None and fix is not None:
+        total = wait + fix
+    return total, fix
+
+
+def timeline(pr: GitHubPullRequest) -> list[tuple[dt.datetime, dict[str, Any]]]:
+    return sorted(
+        (
+            (at, event)
+            for event in pr.timeline
+            if (at := _timestamp(event.get("created_at") or event.get("submitted_at"))) is not None
+        ),
+        key=lambda entry: entry[0],
+    )
+
+
+def _intervals(
+    events: Iterable[tuple[dt.datetime, bool]],
+    start: dt.datetime,
+    end: dt.datetime,
+    *,
+    initially_open: bool = False,
+) -> list[tuple[dt.datetime, dt.datetime]]:
+    opened = start if initially_open else None
+    intervals = []
+    for at, enters in events:
+        if not start <= at <= end:
+            continue
+        if enters:
+            opened = opened or at
+        elif opened is not None:
+            intervals.append((opened, at))
+            opened = None
+    if opened is not None:
+        intervals.append((opened, end))
+    return intervals
+
+
+def _polish_seconds(
+    attempts: Sequence[Mapping[str, Any]], draft: Sequence[tuple[dt.datetime, dt.datetime]]
+) -> float | None:
+    segments = []
+    for run in attempts:
+        if not (
+            run.get("is_resume") is True
+            or run.get("promotion_source") == "polisher"
+            or run.get("outcome") in ("polish", "draft_polish")
+        ):
+            continue
+        wall = duration(run.get("wall_s"))
+        end = _timestamp(run.get("ts_utc"))
+        if (
+            end is None
+            or wall is None
+            or wall > (end - dt.datetime.min.replace(tzinfo=dt.UTC)).total_seconds()
+        ):
+            return None
+        start = end - dt.timedelta(seconds=wall)
+        segments.extend((max(start, a), min(end, b)) for a, b in draft if start < b and a < end)
+    seconds = 0.0
+    last_end = dt.datetime.min.replace(tzinfo=dt.UTC)
+    for start, end in sorted(segments):
+        seconds += max(0.0, (end - max(start, last_end)).total_seconds())
+        last_end = max(last_end, end)
+    return seconds
+
+
+def exact_funnel(
+    outcome: Mapping[str, Any],
+    attempts: Sequence[Mapping[str, Any]],
+    pr: GitHubPullRequest,
+    released_at: dt.datetime | None,
+    *,
+    attempts_complete: bool = True,
+) -> tuple[list[StageTiming], dict[str, Any]]:
+    """Account for measured stages and expose any remaining delivery time."""
+    created = _timestamp(outcome.get("created_ts"))
+    ready = _timestamp(outcome.get("unblocked_ts"))
+    started = _timestamp(outcome.get("started_ts"))
+    merged = _timestamp(pr.merged_at)
+    opened = _timestamp(pr.created_at)
+    values = {"queue_wait": (_elapsed(ready, started), "exact")}
+    if (after_merge := _elapsed(merged, released_at)) is not None:
+        values["merge_to_release"] = (after_merge, "timeline")
+    phase_maps = [_record(run.get("phase_timings_s")) for run in attempts]
+    if phase_maps:
+        for name, aliases in FUNNEL_PHASES.items():
+            if name == "ci_wait_and_fix":
+                known = [
+                    _ci_seconds(run, phases)[0]
+                    for run, phases in zip(attempts, phase_maps, strict=True)
+                ]
+            else:
+                known = [_phase_seconds(phases, aliases) for phases in phase_maps]
+            if any(value is not None for value in known):
+                values[name] = (
+                    sum(value or 0.0 for value in known),
+                    "exact"
+                    if attempts_complete and all(value is not None for value in known)
+                    else "partial",
+                )
+    if opened and merged and opened <= merged:
+        events = timeline(pr)
+        draft_events = [
+            (at, kind == "convert_to_draft")
+            for at, event in events
+            if (kind := event.get("event")) in ("convert_to_draft", "ready_for_review")
+        ]
+        drafted = any(run.get("outcome") in ("draft", "drafted") for run in attempts)
+        draft = _intervals(
+            draft_events,
+            opened,
+            merged,
+            initially_open=bool(draft_events and not draft_events[0][1])
+            or (drafted and not draft_events),
+        )
+        if (draft_events or attempts) and not (drafted and not draft_events):
+            polish = _polish_seconds(attempts, draft)
+            if polish is not None:
+                draft_s = sum((end - start).total_seconds() for start, end in draft)
+                values["draft_hold_wait"] = (
+                    draft_s - polish,
+                    "timeline" if attempts_complete else "partial",
+                )
+        queue_events = []
+        for at, event in events:
+            kind = event.get("event")
+            label = _record(event.get("label")).get("name")
+            if kind in ("added_to_merge_queue", "removed_from_merge_queue", "enqueued", "dequeued"):
+                queue_events.append((at, kind in ("added_to_merge_queue", "enqueued")))
+            elif kind in ("labeled", "unlabeled") and label in ("merge-queue", "mergify-queued"):
+                queue_events.append((at, kind == "labeled"))
+        if queue_events:
+            queue = _intervals(queue_events, opened, merged)
+            values["merge_queue"] = (
+                sum((end - start).total_seconds() for start, end in queue),
+                "timeline",
+            )
+    timings = [
+        StageTiming(stage_name=name, duration_s=seconds, source=source)
+        for name in FUNNEL_STAGES
+        if (seconds := values.get(name, (None, ""))[0]) is not None
+        for source in (values[name][1],)
+    ]
+    delivery = _elapsed(ready, merged)
+    dependency = _elapsed(created, ready)
+    lead = _elapsed(created, merged)
+    measured = sum(
+        stage.duration_s or 0.0 for stage in timings if stage.stage_name != "merge_to_release"
+    )
+    gap = delivery - measured if delivery is not None else None
+    # Phase durations are emitted at wall-clock precision. Keep unknown time
+    # visible and exclude mismatched/partial samples from exact efficiency.
+    balanced = (
+        gap is not None
+        and attempts_complete
+        and abs(gap) <= 1
+        and all(name in values and values[name][0] is not None for name in FUNNEL_STAGES[:-1])
+        and all(stage.source != "partial" for stage in timings)
+    )
+    processing = sum((values.get(name, (0, ""))[0] or 0.0) for name in tuple(FUNNEL_PHASES)[:4])
+    fixes = [_ci_seconds(run, phases)[1] for run, phases in zip(attempts, phase_maps, strict=True)]
+    ci = values.get("ci_wait_and_fix", (None, ""))[0]
+    processing_known = ci == 0 or (
+        ci is not None and bool(fixes) and all(fix is not None for fix in fixes)
+    )
+    if processing_known:
+        processing += sum(fix or 0.0 for fix in fixes)
+    return timings, {
+        "reconciled": balanced,
+        "lead_time_s": lead,
+        "dependency_wait_s": dependency,
+        "delivery_s": delivery,
+        "measured_s": measured,
+        "unattributed_s": gap,
+        "merge_to_release_s": after_merge,
+        "processing_s": processing
+        if balanced and processing_known and delivery is not None and processing <= delivery
+        else None,
+    }
+
+
+def human_response_samples(
+    pr: GitHubPullRequest,
+    retries: Iterable[dt.datetime],
+    clarifications: Iterable[dt.datetime],
+    start: dt.datetime,
+    end: dt.datetime,
+) -> dict[str, list[float]]:
+    owner_events = []
+    retry_events = []
+    for at, event in timeline(pr):
+        label = _record(event.get("label")).get("name")
+        kind = event.get("event")
+        if kind in ("labeled", "unlabeled"):
+            actor = _record(event.get("actor"))
+            actor_login = _text(actor.get("login")).lower()
+            if label == "needs-owner" and (
+                kind == "labeled"
+                or (
+                    actor_login and not actor_login.endswith("[bot]") and actor.get("type") != "Bot"
+                )
+            ):
+                owner_events.append((at, kind == "labeled"))
+            if kind == "labeled" and label in (
+                "needs-retry",
+                "retry-requested",
+                "draft-polish-exhausted",
+                "external-blocker",
+            ):
+                retry_events.append((at, True))
+    for comment in pr.comments:
+        if not comment.is_bot or not (at := _timestamp(comment.data.get("created_at"))):
+            continue
+        body = _text(comment.data.get("body")).lower()
+        if "needs_owner" in body or "needs-owner" in body:
+            owner_events.append((at, True))
+        if "/retry" in body:
+            retry_events.append((at, True))
+    if (
+        not retry_events
+        and (opened := _timestamp(pr.created_at)) is not None
+        and (
+            pr.data.get("draft")
+            or any(event.get("event") == "ready_for_review" for event in pr.timeline)
+        )
+    ):
+        retry_events.append((opened, True))
+
+    def waits(events: Iterable[tuple[dt.datetime, bool]]) -> list[float]:
+        pending = None
+        samples = []
+        for at, requested in sorted(events, key=lambda event: (event[0], not event[1])):
+            if at > end:
+                break
+            if requested:
+                pending = pending or at
+            elif pending is not None:
+                if at >= start:
+                    samples.append((at - pending).total_seconds())
+                pending = None
+        return samples
+
+    retry_responses = [(at, False) for at in retries]
+    return {
+        "human_retry": waits([*retry_events, *retry_responses]),
+        "needs_owner": waits(
+            [*owner_events, *retry_responses, *((at, False) for at in clarifications)]
+        ),
+    }
+
+
+def first_commit_time(pr: GitHubPullRequest) -> dt.datetime | None:
+    if "commits" in pr.incomplete_sections:
+        return None
+    times = [
+        _timestamp(_record(_record(commit.data.get("commit")).get("author")).get("date"))
+        or _timestamp(_record(_record(commit.data.get("commit")).get("committer")).get("date"))
+        for commit in pr.commits
+    ]
+    return min(time for time in times if time is not None) if times and all(times) else None
+
+
+def dora_events(
+    snapshot: GitHubRepoSnapshot,
+) -> Iterator[tuple[str, dt.datetime, list[GitHubPullRequest], bool]]:
+    """Yield known merged PRs and membership coverage for each delivery."""
+    for kind, records in (("releases", snapshot.releases), ("deployments", snapshot.deployments)):
+        deployments = kind == "deployments"
+        events = (
+            (at, record)
+            for record in records
+            if (at := _outcome_time(record, deployments=deployments)) is not None
+        )
+        seen: set[int] = set()
+        deployed_shas: dict[str, list[GitHubPullRequest]] = {}
+        for at, record in sorted(events, key=lambda event: event[0]):
+            commits = record.get("commit_shas", ())
+            shas = {_text(sha) for sha in commits} if isinstance(commits, (tuple, list)) else set()
+            if deployments or "commit_shas" not in record:
+                shas.update((_text(record.get("sha")), _text(record.get("target_commitish"))))
+            shas.discard("")
+            references = record.get("pull_requests", ())
+            numbers = set(
+                number
+                for value in (references if isinstance(references, (tuple, list)) else ())
+                if type(number := _record(value).get("number", value)) is int
+            )
+            included = [
+                pr
+                for pr in snapshot.pull_requests
+                if (merged := _timestamp(pr.merged_at)) is not None
+                and merged <= at
+                and (pr.merge_commit_sha in shas or pr.number in numbers)
+            ]
+            if deployments and (sha := _text(record.get("sha"))):
+                if not commits and not included and sha in deployed_shas:
+                    included = deployed_shas[sha]
+                if included:
+                    deployed_shas[sha] = included
+            new_prs = [pr for pr in included if pr.number not in seen]
+            if kind == "releases" or new_prs:
+                included = new_prs
+            seen.update(pr.number for pr in included)
+            complete = record.get("commit_shas_complete") is not False
+            if included or not complete:
+                yield kind, at, included, complete
 
 
 def _delivery_runs(

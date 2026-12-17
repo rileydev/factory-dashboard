@@ -4,7 +4,7 @@ import io
 import json
 import os
 from collections import Counter
-from datetime import datetime
+from datetime import UTC, datetime
 from email.message import Message
 from pathlib import Path
 from threading import Event
@@ -15,6 +15,7 @@ from urllib.request import HTTPSHandler, Request, build_opener
 
 import pytest
 
+from factory_dashboard import fleet_aggregator as fleet
 from factory_dashboard import fleet_github as gh
 
 TOKEN = "github_pat_fixture123456"
@@ -850,3 +851,341 @@ def test_stopping_mid_poll_cancels_remaining_requests(token_file: Path) -> None:
     assert collector.get_snapshot(REPO) is None
     assert api.paths() == {"/pulls": 1}
     assert collector.collect_repo(REPO).repo_slug == REPO
+
+
+def test_outcome_collection_enriches_successful_deployments_and_release_tags(
+    token_file: Path,
+) -> None:
+    api = GitHub()
+    empty_repo(api)
+    api.set(
+        "/releases",
+        [
+            {
+                "id": 10,
+                "tag_name": "v1",
+                "published_at": RUN_UPDATED_AT,
+                "created_at": "2025-01-01T00:00:00Z",
+            },
+            {"id": 11, "tag_name": "v2-rc", "published_at": RUN_UPDATED_AT, "prerelease": True},
+        ],
+    )
+    api.set(
+        "/deployments",
+        [
+            {"id": 15, "sha": MERGE, "created_at": RUN_UPDATED_AT},
+            {"id": 16, "sha": HEAD, "created_at": RUN_UPDATED_AT},
+        ],
+    )
+    api.set(
+        "/deployments/15/statuses",
+        [
+            {"state": "inactive", "created_at": "2026-12-16T13:00:00Z"},
+            {"state": "success", "created_at": RUN_UPDATED_AT},
+        ],
+        ETag='"success"',
+    )
+    api.set("/deployments/16/statuses", [{"state": "failure", "created_at": RUN_UPDATED_AT}])
+    recent_commit = {"sha": MERGE, "commit": {"committer": {"date": RUN_UPDATED_AT}}}
+    api.set("/commits", [recent_commit], ETag='"commits"')
+    collector = gh.FleetGitHubCollector(
+        token_file,
+        opener=api,
+        clock=lambda: NOW,
+        enrich_deployment_statuses=True,
+        collect_outcome_evidence=True,
+    )
+    snapshot = collector.collect_repo(REPO)
+    assert snapshot.deployments_present
+    assert snapshot.open_pull_requests == ()
+    assert snapshot.deployments[0]["commit_shas"] == [MERGE]
+    assert snapshot.deployments[0]["statuses"][1]["state"] == "success"
+    assert "commit_shas" not in snapshot.deployments[1]
+    assert snapshot.releases[0]["commit_shas"] == [MERGE]
+    assert "commit_shas" not in snapshot.releases[1]
+    assert not snapshot.incomplete_sections
+    queries = [
+        parse_qs(urlsplit(req.full_url).query)
+        for req in api.requests
+        if urlsplit(req.full_url).path == f"{ROOT}/commits"
+    ]
+    assert [query["sha"] for query in queries] == [["v1"], [MERGE]]
+    assert all("since" not in query for query in queries)
+    api.requests.clear()
+    assert collector.collect_repo(REPO) == snapshot
+    statuses = next(req for req in api.requests if "/deployments/15/statuses" in req.full_url)
+    assert statuses.get_header("If-none-match") == '"success"'
+
+
+def test_unavailable_deployment_evidence_keeps_the_release_snapshot(token_file: Path) -> None:
+    api = GitHub()
+    empty_repo(api)
+    api.set("/releases", [{"id": 1, "published_at": RUN_UPDATED_AT, "tag_name": "v1"}])
+    api.set("/commits", [{"sha": MERGE, "commit": {"committer": {"date": RUN_UPDATED_AT}}}])
+    api.set("/deployments", {}, status=404)
+    collector = gh.FleetGitHubCollector(
+        token_file,
+        opener=api,
+        clock=lambda: NOW,
+        collect_outcome_evidence=True,
+        enrich_deployment_statuses=True,
+    )
+    snapshot = collector.collect_repo(REPO)
+    assert snapshot.incomplete_sections == ("deployments",)
+    assert snapshot.deployments_present is None
+    assert snapshot.releases[0]["published_at"] == RUN_UPDATED_AT
+    api.set("/deployments", [{"id": 16, "sha": HEAD, "created_at": RUN_UPDATED_AT}])
+    api.set("/deployments/16/statuses", {}, status=404)
+    snapshot = collector.collect_repo(REPO)
+    assert snapshot.incomplete_sections == ("deployments",)
+    assert snapshot.deployments_present
+    assert "statuses" not in snapshot.deployments[0]
+
+
+def test_release_membership_is_incomplete_when_ancestry_predates_pr_history(
+    token_file: Path,
+) -> None:
+    api = GitHub()
+    empty_repo(api)
+    old = "2026-11-07T12:00:00Z"
+    api.set("/releases", [{"id": 1, "published_at": RUN_UPDATED_AT, "tag_name": "v1"}])
+    api.set("/commits", [{"sha": MERGE, "commit": {"committer": {"date": old}}}])
+    collector = gh.FleetGitHubCollector(
+        token_file, opener=api, clock=lambda: NOW, collect_outcome_evidence=True
+    )
+    snapshot = collector.collect_repo(REPO)
+    assert snapshot.pull_requests == ()
+    assert snapshot.releases[0]["commit_shas"] == [MERGE]
+    assert snapshot.releases[0]["commit_shas_complete"] is False
+    result = fleet._aggregate_outcomes([])
+    fleet._phase2_dora(result, [snapshot], set(), datetime.fromtimestamp(NOW, UTC), True)
+    assert not result["dora"]["releases"]["collection_complete"]
+    assert not result["dora"]["releases"]["lead_time_complete"]
+
+
+@pytest.mark.parametrize("status_available", [True, False])
+def test_dora_checks_older_deployments_for_recent_success(
+    token_file: Path, status_available: bool
+) -> None:
+    api = GitHub()
+    full_repo(api)
+    api.set("/releases", [])
+    api.set(
+        "/deployments",
+        [
+            {
+                "id": 15,
+                "sha": MERGE,
+                "environment": "production",
+                "created_at": "2026-11-01T12:00:00Z",
+            }
+        ],
+    )
+    if status_available:
+        api.set("/deployments/15/statuses", [{"state": "success", "created_at": RUN_UPDATED_AT}])
+        api.set("/commits", [{"sha": MERGE, "commit": {"committer": {"date": RUN_UPDATED_AT}}}])
+    else:
+        api.set("/deployments/15/statuses", {}, status=404)
+    collector = gh.FleetGitHubCollector(
+        token_file,
+        opener=api,
+        clock=lambda: NOW,
+        enrich_deployment_statuses=True,
+        collect_outcome_evidence=True,
+    )
+    snapshot = collector.collect_repo(REPO)
+    assert api.paths()["/deployments/15/statuses"] == 1
+    result = fleet._aggregate_outcomes([])
+    fleet._phase2_dora(result, [snapshot], set(), datetime.fromtimestamp(NOW, UTC), True)
+    for kind in ("deployments", "delivery"):
+        assert result["dora"][kind]["collection_complete"] == status_available
+        assert result["dora"][kind]["30"]["count"] == int(status_available)
+
+
+def test_dora_stops_at_an_old_success_in_each_environment(token_file: Path) -> None:
+    api = GitHub()
+    full_repo(api)
+    old = "2026-09-30T12:00:00Z"
+    older = "2026-09-29T12:00:00Z"
+    old_sha = "c" * 40
+    production = {"sha": old_sha, "environment": "production", "created_at": older}
+    api.set(
+        "/deployments",
+        [
+            {"id": 1, **production, "sha": MERGE, "created_at": RUN_UPDATED_AT},
+            {"id": 2, **production, "created_at": old},
+            *({"id": number, **production} for number in range(3, 48)),
+            {"id": 48, **production, "sha": MERGE, "environment": "staging"},
+        ],
+    )
+    for number in range(1, 49):
+        success = RUN_UPDATED_AT if number in (1, 48) else old
+        api.set(f"/deployments/{number}/statuses", [{"state": "success", "created_at": success}])
+    commit = {"sha": MERGE, "commit": {"committer": {"date": RUN_UPDATED_AT}}}
+    api.set(f"/compare/{old_sha}...{MERGE}", {"total_commits": 1, "commits": [commit]})
+    api.set("/commits", [commit])
+    collector = gh.FleetGitHubCollector(
+        token_file,
+        opener=api,
+        clock=lambda: NOW,
+        enrich_deployment_statuses=True,
+        collect_outcome_evidence=True,
+    )
+    snapshot = collector.collect_repo(REPO)
+    status_paths = {path for path in api.paths() if path.endswith("/statuses")}
+    assert status_paths == {f"/deployments/{n}/statuses" for n in (1, 2, 48)}
+    result = fleet._aggregate_outcomes([])
+    fleet._phase2_dora(result, [snapshot], set(), datetime.fromtimestamp(NOW, UTC), True)
+    for kind in ("deployments", "delivery"):
+        assert result["dora"][kind]["collection_complete"]
+        assert result["dora"][kind]["30"]["count"] == 2
+
+
+@pytest.mark.parametrize(
+    "previous_at, visible_deliveries", [("2026-11-01T12:00:00Z", 1), ("2026-11-15T12:00:00Z", 2)]
+)
+def test_dora_compares_against_the_preceding_delivery(
+    token_file: Path, previous_at: str, visible_deliveries: int
+) -> None:
+    api = GitHub()
+    full_repo(api)
+    old_merge = "c" * 40
+    api.set(
+        "/releases",
+        [
+            {"id": 2, "tag_name": "v2", "published_at": "2026-12-16T13:00:00Z"},
+            {"id": 3, "tag_name": "v3-rc", "published_at": RUN_UPDATED_AT, "prerelease": True},
+            {"id": 1, "tag_name": "v1", "published_at": previous_at},
+        ],
+    )
+    api.set(
+        "/deployments",
+        [
+            {"id": 2, "sha": MERGE, "environment": "production", "created_at": RUN_UPDATED_AT},
+            {"id": 1, "sha": old_merge, "environment": "production", "created_at": previous_at},
+        ],
+    )
+    api.set("/deployments/2/statuses", [{"state": "success", "created_at": "2026-12-16T13:00:00Z"}])
+    api.set("/deployments/1/statuses", [{"state": "success", "created_at": previous_at}])
+    new_commit = {"sha": MERGE, "commit": {"committer": {"date": RUN_UPDATED_AT}}}
+    old_commit = {"sha": old_merge, "commit": {"committer": {"date": "2026-09-28T00:00:00Z"}}}
+    for comparison in ("v1...v2", f"{old_merge}...{MERGE}"):
+        api.set(f"/compare/{comparison}", {"total_commits": 1, "commits": [new_commit]})
+
+    def open_api(req: Request, *, timeout: float) -> Response:
+        url = urlsplit(req.full_url)
+        if url.path == f"{ROOT}/commits":
+            (ref,) = parse_qs(url.query)["sha"]
+            api.set(
+                "/commits", [old_commit] if ref in ("v1", old_merge) else [new_commit, old_commit]
+            )
+        return api(req, timeout=timeout)
+
+    collector = gh.FleetGitHubCollector(
+        token_file,
+        opener=open_api,
+        clock=lambda: NOW,
+        enrich_deployment_statuses=True,
+        collect_outcome_evidence=True,
+    )
+    snapshot = collector.collect_repo(REPO)
+    assert snapshot.incomplete_sections == ()
+    assert snapshot.releases[0]["commit_shas"] == snapshot.deployments[0]["commit_shas"] == [MERGE]
+    assert len(snapshot.deployments) == visible_deliveries
+    assert len(snapshot.releases) == visible_deliveries + 1  # Includes the prerelease.
+    result = fleet._aggregate_outcomes([])
+    fleet._phase2_dora(result, [snapshot], set(), datetime.fromtimestamp(NOW, UTC), True)
+    assert result["scorecard"]["speed"]["dora_releases_30d"] == 1
+    for kind in ("releases", "deployments", "delivery"):
+        assert result["dora"][kind]["collection_complete"]
+        assert result["dora"][kind]["30"]["count"] == 1
+
+
+@pytest.mark.parametrize("old_change, truncated", [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize("known_pr", [True, False])
+def test_release_ranges_check_new_changes_and_paginate(
+    token_file: Path, old_change: bool, truncated: bool, known_pr: bool
+) -> None:
+    api = GitHub()
+    full_repo(api)
+    api.set("/deployments", [])
+    # Release list order can differ from publication order.
+    api.set(
+        "/releases",
+        [
+            {"tag_name": "v1", "published_at": "2026-12-16T13:00:00Z"},
+            {"tag_name": "v2", "published_at": "2026-12-16T14:00:00Z", "target_commitish": MERGE},
+            {"tag_name": "v0", "published_at": "2026-10-01T12:00:00Z"},
+        ],
+    )
+    api.set(
+        "/pulls/1/commits",
+        [
+            {"sha": HEAD, "commit": {"author": {"date": "2026-12-14T12:00:00Z"}}},
+            {"sha": "f" * 40, "commit": {"author": {"date": "2026-12-15T12:00:00Z"}}},
+        ],
+    )
+    api.set("/compare/v1...v2", {"total_commits": 0, "commits": []})
+    path = "/compare/v0...v1"
+    date = "2026-11-07T12:00:00Z" if old_change else "2026-12-13T12:00:00Z"
+    api.set(
+        path,
+        {
+            "total_commits": 3,
+            "commits": [
+                {"sha": HEAD, "commit": {"committer": {"date": date}}},
+                {
+                    "sha": MERGE if known_pr else "d" * 40,
+                    "commit": {"committer": {"date": RUN_UPDATED_AT}},
+                },
+            ],
+        },
+        Link=f'<https://api.github.com{ROOT}{path}?page=2>; rel="next"',
+    )
+    api.set(
+        path,
+        {
+            "total_commits": 3,
+            "commits": []
+            if truncated
+            else [{"sha": "e" * 40, "commit": {"committer": {"date": "2026-12-14T12:00:00Z"}}}],
+        },
+        page=2,
+    )
+    collector = gh.FleetGitHubCollector(
+        token_file, opener=api, clock=lambda: NOW, collect_outcome_evidence=True
+    )
+    snapshot = collector.collect_repo(REPO)
+    assert api.paths()[path] == 2
+    assert snapshot.releases[1]["commit_shas"] == []
+    result = fleet._aggregate_outcomes([])
+    fleet._phase2_dora(result, [snapshot], set(), datetime.fromtimestamp(NOW, UTC), True)
+    assert snapshot.releases[0]["commit_shas_complete"] == (not old_change and not truncated)
+    verified_count = known_pr or not (old_change or truncated)
+    for kind in ("releases", "delivery"):
+        assert result["dora"][kind]["collection_complete"] == verified_count
+        assert result["dora"][kind]["lead_time_complete"] == (not old_change and not truncated)
+        assert result["dora"][kind]["30"]["count"] == int(known_pr)
+    assert result["scorecard"]["speed"]["dora_releases_30d"] == (
+        int(known_pr) if verified_count else None
+    )
+
+
+def test_release_membership_withholds_unknown_boundary(
+    token_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(gh, "_RELEASE_DEPLOYMENT_PAGE_LIMIT", 1)
+    api = GitHub()
+    empty_repo(api)
+    api.set(
+        "/releases",
+        [{"tag_name": "v2", "published_at": RUN_UPDATED_AT}],
+        Link=f'<https://api.github.com{ROOT}/releases?page=2>; rel="next"',
+    )
+    collector = gh.FleetGitHubCollector(
+        token_file, opener=api, clock=lambda: NOW, collect_outcome_evidence=True
+    )
+    snapshot = collector.collect_repo(REPO)
+    assert snapshot.incomplete_sections == ("releases",)
+    assert snapshot.releases[0]["commit_shas"] == []
+    assert api.paths()["/commits"] == 0
