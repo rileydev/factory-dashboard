@@ -21,8 +21,13 @@ from types import FrameType
 from typing import Any
 
 from factory_dashboard.fleet_discovery import normalize_coder_url
+from factory_dashboard.fleet_github import FleetGitHubCollector, GitHubCollectionError
 from factory_dashboard.fleet_server import FleetApp, create_fleet_server
-from factory_dashboard.models import DashboardConfig, parse_coder_base_path
+from factory_dashboard.models import (
+    DEFAULT_HUMAN_HOURLY_RATE_USD,
+    DashboardConfig,
+    parse_coder_base_path,
+)
 from factory_dashboard.security import build_security_policy, parse_external_access_url
 from factory_dashboard.server import DashboardApp, create_server
 from factory_dashboard.telemetry import (
@@ -35,6 +40,7 @@ DEFAULT_UNIT_NAME = "factory-dashboard.service"
 DEFAULT_FLEET_UNIT_NAME = "factory-fleet-dashboard.service"
 DEFAULT_FLEET_PORT = 8375
 DEFAULT_FLEET_ENV_FILE = "/etc/factory-fleet-dashboard/env"
+_DEFAULT_FLEET_HOST_MONTHLY_COST_USD = 0.0
 _REPO_SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+")
 _GIT_REMOTE_PREFIX_RE = re.compile(r"git@github\.com:|https://github\.com/|ssh://git@github\.com/")
 _FLEET_UNIT_NAME_RE = re.compile(r"[A-Za-z0-9:_.\\-]+(?:@[A-Za-z0-9:_.@\\-]*)?\.service")
@@ -89,8 +95,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--beads-cache-ttl-s", type=float, default=None)
     p.add_argument("--budget-cache-ttl-s", type=float, default=None)
     p.add_argument(
+        "--github-token-file",
+        help="Private read-only GitHub token file (env FACTORY_DASHBOARD_GITHUB_TOKEN_FILE).",
+    )
+    p.add_argument(
+        "--human-hourly-rate",
+        help="Hourly labor cost in USD (default 150.0, env FACTORY_DASHBOARD_HUMAN_HOURLY_RATE).",
+    )
+    p.add_argument(
         "--host-monthly-cost-usd",
-        help="Monthly infrastructure cost for this workspace (env HOST_MONTHLY_COST_USD).",
+        help="Monthly infrastructure cost in USD (fleet default 0.0, "
+        "env FACTORY_DASHBOARD_HOST_MONTHLY_COST_USD).",
     )
     p.add_argument("--sse-poll-interval-s", type=float, default=None)
     p.add_argument("--max-sse-clients", type=int, default=None)
@@ -158,6 +173,16 @@ def _parse_number(raw: Any, name: str, kind: type) -> Any:
         raise ValueError(f"invalid {name}: {raw!r}") from None
     if kind is float and not math.isfinite(value):
         raise ValueError(f"invalid {name}: {raw!r}")
+    return value
+
+
+def _parse_cost(raw: Any, name: str) -> float:
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"invalid {name}") from None
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"{name} must be finite and non-negative")
     return value
 
 
@@ -232,6 +257,40 @@ def build_dashboard_app(config: DashboardConfig, settings: TelemetrySettings) ->
     )
 
 
+class _FleetAppWithGitHub(FleetApp):
+    def __init__(
+        self,
+        config: DashboardConfig,
+        collector: FleetGitHubCollector,
+        *,
+        host_telemetry: bool,
+        host_sampler: HostTelemetrySampler | None,
+    ) -> None:
+        super().__init__(config, host_telemetry=host_telemetry, host_sampler=host_sampler)
+        self.github_collector = collector
+        self._github_repositories: set[str] = set()
+        if config.repo_slug:
+            self._github_repositories.add(config.repo_slug)
+
+    def _tracked_repositories(self) -> list[str]:
+        # Preserve repo identities learned from live workspace snapshots after
+        # those workspaces stop or are removed from Coder.
+        self._github_repositories.update(
+            workspace.repo_slug
+            for workspace in self.aggregator.get_overview().workspaces
+            if workspace.repo_slug
+        )
+        return sorted(self._github_repositories)
+
+    def start_github_collection(self) -> None:
+        threading.Thread(
+            target=self.github_collector.run,
+            args=(self._tracked_repositories, self.shutdown_event),
+            name="fleet-github",
+            daemon=True,
+        ).start()
+
+
 def build_fleet_app(config: DashboardConfig, settings: TelemetrySettings) -> FleetApp:
     """Build the fleet app with the resolved telemetry settings."""
     sampler = (
@@ -241,6 +300,13 @@ def build_fleet_app(config: DashboardConfig, settings: TelemetrySettings) -> Fle
         if settings.host_telemetry
         else None
     )
+    if config.github_token_file is not None:
+        collector = FleetGitHubCollector(
+            config.github_token_file, timeout=config.fleet_request_timeout_s
+        )
+        return _FleetAppWithGitHub(
+            config, collector, host_telemetry=settings.host_telemetry, host_sampler=sampler
+        )
     return FleetApp(config, host_telemetry=settings.host_telemetry, host_sampler=sampler)
 
 
@@ -321,6 +387,20 @@ def infer_repo_slug(
     return slug if _valid_repo_slug(slug) else ""
 
 
+def _configured_costs(
+    args: argparse.Namespace, env: Mapping[str, str]
+) -> tuple[str | None, str | None]:
+    return (
+        _pick(args.human_hourly_rate, env, "FACTORY_DASHBOARD_HUMAN_HOURLY_RATE", None),
+        _pick(
+            args.host_monthly_cost_usd,
+            env,
+            "FACTORY_DASHBOARD_HOST_MONTHLY_COST_USD",
+            env.get("HOST_MONTHLY_COST_USD") or None,
+        ),
+    )
+
+
 def resolve_config(
     args: argparse.Namespace, env: Mapping[str, str] | None = None
 ) -> DashboardConfig:
@@ -328,12 +408,14 @@ def resolve_config(
     env = os.environ if env is None else env
     base = DashboardConfig()
     fleet = bool(args.fleet or args.print_fleet_systemd_unit or args.install_fleet_systemd)
-    raw_host_cost = _pick(args.host_monthly_cost_usd, env, "HOST_MONTHLY_COST_USD", None)
-    host_cost = None
+    raw_human_rate, raw_host_cost = _configured_costs(args, env)
+    host_cost = _DEFAULT_FLEET_HOST_MONTHLY_COST_USD if fleet else None
     if raw_host_cost is not None:
-        host_cost = _parse_number(raw_host_cost, "host monthly cost", float)
-        if host_cost < 0:
-            raise ValueError("host monthly cost must be non-negative")
+        host_cost = _parse_cost(raw_host_cost, "host monthly cost")
+    human_rate = _parse_cost(
+        base.human_hourly_rate_usd if raw_human_rate is None else raw_human_rate,
+        "human hourly rate",
+    )
     port = _pick(
         args.port, env, "FACTORY_DASHBOARD_PORT", DEFAULT_FLEET_PORT if fleet else base.port
     )
@@ -367,6 +449,9 @@ def resolve_config(
         or path_owner
     )
     coder_token_file = _pick(args.coder_token_file, env, "CODER_API_TOKEN_FILE", None)
+    github_token_file = _pick(
+        args.github_token_file, env, "FACTORY_DASHBOARD_GITHUB_TOKEN_FILE", None
+    )
     fleet_targets = _pick(args.fleet_targets, env, "FACTORY_DASHBOARD_FLEET_TARGETS", None)
     config = replace(
         base,
@@ -392,7 +477,9 @@ def resolve_config(
         workspace_id=workspace_id,
         workspace_name=workspace_name,
         workspace_owner=workspace_owner,
+        human_hourly_rate_usd=human_rate,
         host_monthly_cost_usd=host_cost,
+        github_token_file=Path(github_token_file) if github_token_file else None,
         fleet_mode=fleet,
         coder_url=coder_url,
         coder_token_file=Path(coder_token_file) if coder_token_file else None,
@@ -476,6 +563,8 @@ def render_systemd_unit(
     )
     if config.host_monthly_cost_usd is not None:
         argv += ["--host-monthly-cost-usd", str(config.host_monthly_cost_usd)]
+    if config.human_hourly_rate_usd != DEFAULT_HUMAN_HOURLY_RATE_USD:
+        argv += ["--human-hourly-rate", str(config.human_hourly_rate_usd)]
     argv += _telemetry_argv(settings or TelemetrySettings())
     exec_start = " ".join(_quote(a) for a in argv)
     return (
@@ -557,8 +646,9 @@ def render_fleet_systemd_unit(
     python_executable: str | None = None,
     env_file: str = DEFAULT_FLEET_ENV_FILE,
     settings: TelemetrySettings | None = None,
+    cost_overrides: tuple[float | None, float | None] | None = None,
 ) -> str:
-    """Render the always-on fleet user unit. Secrets come only from ``env_file``."""
+    """Render the always-on fleet user unit with credential file paths."""
     python = python_executable or sys.executable or "python3"
     argv = [
         python,
@@ -574,6 +664,23 @@ def render_fleet_systemd_unit(
         argv += ["--coder-url", coder_url]
     if config.coder_token_file is not None:
         argv += ["--coder-token-file", str(Path(config.coder_token_file).absolute())]
+    if config.github_token_file is not None:
+        argv += ["--github-token-file", str(config.github_token_file.absolute())]
+    if config.repo_slug:
+        argv += ["--repo-slug", config.repo_slug]
+    if cost_overrides is None:
+        # Programmatic callers can pin runtime defaults through cost_overrides.
+        human_rate = config.human_hourly_rate_usd
+        host_cost = config.host_monthly_cost_usd
+        cost_overrides = (
+            None if human_rate == DEFAULT_HUMAN_HOURLY_RATE_USD else human_rate,
+            None if host_cost == _DEFAULT_FLEET_HOST_MONTHLY_COST_USD else host_cost,
+        )
+    human_rate, host_cost = cost_overrides
+    if human_rate is not None:
+        argv += ["--human-hourly-rate", str(human_rate)]
+    if host_cost is not None:
+        argv += ["--host-monthly-cost-usd", str(host_cost)]
     if config.coder_workspace_query:
         argv += ["--coder-workspace-query", config.coder_workspace_query]
     argv += ["--coder-app-slug", config.coder_app_slug]
@@ -626,13 +733,18 @@ def install_fleet_systemd_unit(
     env_file: str = DEFAULT_FLEET_ENV_FILE,
     runner: Callable[..., Any] | None = None,
     settings: TelemetrySettings | None = None,
+    cost_overrides: tuple[float | None, float | None] | None = None,
 ) -> Path:
     """Atomically write the fleet user unit and reload systemd if available."""
     if len(unit_name) > 255 or _FLEET_UNIT_NAME_RE.fullmatch(unit_name) is None:
         raise ValueError(f"invalid systemd unit name: {unit_name!r}")
     target_dir = unit_dir if unit_dir is not None else Path.home() / ".config/systemd/user"
     content = render_fleet_systemd_unit(
-        config, python_executable=python_executable, env_file=env_file, settings=settings
+        config,
+        python_executable=python_executable,
+        env_file=env_file,
+        settings=settings,
+        cost_overrides=cost_overrides,
     )
     return _write_unit(content, target_dir, unit_name, runner)
 
@@ -682,12 +794,25 @@ def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = N
         return 0
 
     if args.print_fleet_systemd_unit or args.install_fleet_systemd:
+        raw_human_rate, raw_host_cost = _configured_costs(args, os.environ if env is None else env)
+        cost_overrides = (
+            config.human_hourly_rate_usd if raw_human_rate is not None else None,
+            config.host_monthly_cost_usd if raw_host_cost is not None else None,
+        )
         try:
             if args.print_fleet_systemd_unit:
-                print(render_fleet_systemd_unit(config, settings=settings), end="")
+                print(
+                    render_fleet_systemd_unit(
+                        config, settings=settings, cost_overrides=cost_overrides
+                    ),
+                    end="",
+                )
                 return 0
             path = install_fleet_systemd_unit(
-                config, unit_name=args.fleet_unit_name, settings=settings
+                config,
+                unit_name=args.fleet_unit_name,
+                settings=settings,
+                cost_overrides=cost_overrides,
             )
         except ValueError as exc:
             parser.error(str(exc))
@@ -698,11 +823,15 @@ def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = N
         print(format_tailscale_serve_instructions(config), end="")
         return 0
 
-    server = (
-        create_fleet_server(config, app=build_fleet_app(config, settings))
-        if config.fleet_mode
-        else create_server(config, app=build_dashboard_app(config, settings))
-    )
+    fleet_app = None
+    if config.fleet_mode:
+        try:
+            fleet_app = build_fleet_app(config, settings)
+        except GitHubCollectionError as exc:
+            parser.error(str(exc))
+        server = create_fleet_server(config, app=fleet_app)
+    else:
+        server = create_server(config, app=build_dashboard_app(config, settings))
 
     def _stop(_signum: int, _frame: FrameType | None) -> None:
         threading.Thread(target=server.shutdown, daemon=True).start()
@@ -710,7 +839,11 @@ def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = N
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
     try:
+        if isinstance(fleet_app, _FleetAppWithGitHub):
+            fleet_app.start_github_collection()
         server.serve_forever()
     finally:
+        if isinstance(fleet_app, _FleetAppWithGitHub):
+            fleet_app.shutdown_event.set()
         server.server_close()
     return 0

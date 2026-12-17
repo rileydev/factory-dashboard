@@ -977,3 +977,178 @@ def test_build_apps_wire_settings(tmp_path: Path) -> None:
     assert fleet.host_sampler is not None and fleet.host_sampler._warn_pct == 60.0
     off = cli.build_fleet_app(config, cli.TelemetrySettings(host_telemetry=False))
     assert off.host_sampler is None
+
+
+def test_fleet_github_and_cost_options_round_trip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    token = "github_pat_secret_fixture"
+    token_file = Path("private github token")
+    token_file.write_text(token)
+    token_file.chmod(0o600)
+    env = {
+        "FACTORY_DASHBOARD_GITHUB_TOKEN_FILE": str(token_file),
+        "FACTORY_DASHBOARD_HUMAN_HOURLY_RATE": "175.50",
+        "FACTORY_DASHBOARD_HOST_MONTHLY_COST_USD": "725.25",
+        "HOST_MONTHLY_COST_USD": "999.0",
+        "GITHUB_TOKEN": token,
+    }
+    defaults = cli.resolve_config(_args("--fleet"), {})
+    assert defaults.github_token_file is None
+    assert defaults.human_hourly_rate_usd == 150.0
+    assert defaults.host_monthly_cost_usd == 0.0
+
+    config = cli.resolve_config(_args("--fleet", "--repo-slug", "owner/repo"), env)
+    assert config.github_token_file == token_file
+    assert config.human_hourly_rate_usd == 175.5
+    assert config.host_monthly_cost_usd == 725.25
+    flags = [
+        "--fleet",
+        "--github-token-file",
+        "/other/token",
+        "--human-hourly-rate",
+        "140",
+        "--host-monthly-cost-usd",
+        "0",
+    ]
+    override = cli.resolve_config(_args(*flags), env)
+    assert override.github_token_file == Path("/other/token")
+    assert override.human_hourly_rate_usd == 140.0 and override.host_monthly_cost_usd == 0.0
+
+    text = cli.render_fleet_systemd_unit(config, python_executable="/python")
+    assert token not in text
+    command = next(
+        line.removeprefix("ExecStart=")
+        for line in text.splitlines()
+        if line.startswith("ExecStart=")
+    )
+    service = cli.resolve_config(_args(*shlex.split(command)[3:]), {})
+    assert service.github_token_file == token_file.absolute()
+    assert service.human_hourly_rate_usd == config.human_hourly_rate_usd
+    assert service.host_monthly_cost_usd == config.host_monthly_cost_usd
+    assert service.repo_slug == config.repo_slug
+
+    assert cli.main(["--fleet", "--dry-run"], env=env) == 0
+    dry_run = capsys.readouterr().out
+    assert token not in dry_run
+    assert json.loads(dry_run)["config"]["github_token_file"] == str(token_file)
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_print_fleet_unit_costs_allow_service_environment_unless_explicit(
+    capsys: pytest.CaptureFixture[str], explicit: bool
+) -> None:
+    args = ["--print-fleet-systemd-unit"]
+    if explicit:
+        args += ["--human-hourly-rate", "150", "--host-monthly-cost-usd", "0"]
+    assert cli.main(args, env={}) == 0
+    unit = capsys.readouterr().out
+    assert f"EnvironmentFile=-{cli.DEFAULT_FLEET_ENV_FILE}" in unit
+    command = next(line for line in unit.splitlines() if line.startswith("ExecStart="))
+    assert ("--human-hourly-rate" in command) is explicit
+    assert ("--host-monthly-cost-usd" in command) is explicit
+    service_config = cli.resolve_config(
+        _args(*shlex.split(command)[3:]),
+        {
+            "FACTORY_DASHBOARD_HUMAN_HOURLY_RATE": "175.5",
+            "FACTORY_DASHBOARD_HOST_MONTHLY_COST_USD": "725.25",
+        },
+    )
+    costs = (service_config.human_hourly_rate_usd, service_config.host_monthly_cost_usd)
+    assert costs == ((150.0, 0.0) if explicit else (175.5, 725.25))
+
+
+@pytest.mark.parametrize("option", ["--human-hourly-rate", "--host-monthly-cost-usd"])
+@pytest.mark.parametrize("value", ["nan", "inf", "-1", "bad"])
+def test_cost_options_require_finite_nonnegative_values(option: str, value: str) -> None:
+    with pytest.raises(ValueError, match=r"human hourly rate|host monthly cost"):
+        cli.resolve_config(_args("--fleet", option, value), {})
+
+
+def test_single_workspace_unit_preserves_explicit_human_rate() -> None:
+    config = cli.resolve_config(_args("--human-hourly-rate", "90"), {})
+    unit = cli.render_systemd_unit(config, python_executable="/python")
+    assert "--human-hourly-rate 90.0" in unit
+
+
+def test_single_workspace_unit_keeps_unset_host_cost_unobserved() -> None:
+    config = cli.resolve_config(_args(), {})
+    assert config.host_monthly_cost_usd is None
+    assert "--host-monthly-cost-usd" not in cli.render_systemd_unit(
+        config, python_executable="/python"
+    )
+
+
+def test_fleet_startup_rejects_an_insecure_github_token_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    token = "github_pat_secret_fixture"
+    token_file = tmp_path / token
+    token_file.write_text(token)
+    token_file.chmod(0o644)
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--fleet", "--github-token-file", str(token_file)], env={})
+    assert exc.value.code == 2
+    error = capsys.readouterr().err
+    assert "private regular file" in error
+    assert token not in error
+
+
+def test_fleet_starts_one_collector_and_tracks_repositories_after_sleep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from threading import Event
+    from types import SimpleNamespace
+
+    token_file = tmp_path / "github-token"
+    token_file.write_text("github_pat_shared")
+    token_file.chmod(0o600)
+    started = Event()
+    apps: list[Any] = []
+    tracked: list[list[str]] = []
+    stop_events: list[Event] = []
+    repos = [
+        SimpleNamespace(repo_slug="owner/observed-repo"),
+        SimpleNamespace(repo_slug="owner/observed-repo"),
+        SimpleNamespace(repo_slug=""),
+    ]
+
+    class Server(FakeServer):
+        def serve_forever(self) -> None:
+            assert started.wait(2)
+            super().serve_forever()
+
+    server = Server()
+
+    def run(_collector: Any, repositories: Any, stop: Event) -> None:
+        stop_events.append(stop)
+        tracked.append(repositories())
+        repos.clear()
+        tracked.append(repositories())
+        started.set()
+
+    def make(_config: DashboardConfig, **kwargs: Any) -> Server:
+        app = kwargs["app"]
+        apps.append(app)
+        monkeypatch.setattr(
+            app.aggregator, "get_overview", lambda: SimpleNamespace(workspaces=repos)
+        )
+        return server
+
+    monkeypatch.setattr(cli.FleetGitHubCollector, "run", run)
+    monkeypatch.setattr(cli, "create_fleet_server", make)
+    monkeypatch.setattr(
+        cli.signal, "signal", lambda sig, handler: server.handlers.__setitem__(sig, handler)
+    )
+    assert (
+        cli.main(
+            ["--fleet", "--repo-slug", "owner/configured", "--github-token-file", str(token_file)],
+            env={},
+        )
+        == 0
+    )
+    assert len(stop_events) == 1 and stop_events[0] is apps[0].shutdown_event
+    assert stop_events[0].is_set()
+    assert tracked == [["owner/configured", "owner/observed-repo"]] * 2
+    assert server.closed
