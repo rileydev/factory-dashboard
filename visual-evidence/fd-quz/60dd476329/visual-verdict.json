@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "verdict": "PASS",
+  "deterministic_ok": true,
+  "vlm_verdict": "PASS",
+  "model": "gpt-6.2-astra",
+  "bead_id": "fd-quz",
+  "ts_utc": "2026-12-17T08:54:38Z",
+  "totals": {
+    "captures": 4,
+    "console_errors": 0,
+    "page_errors": 0,
+    "axe_blocking": 0,
+    "axe_warnings": 0
+  },
+  "captures": [
+    {
+      "index": 1,
+      "route": "/",
+      "viewport": "1440x900",
+      "label": "Desktop",
+      "file": "desktop.png",
+      "sha256": "bb8c826919132df82d253fa7ce120fe308fa181afb14bf4e6d3f0d6d8b1621c3",
+      "size_bytes": 288661,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    },
+    {
+      "index": 2,
+      "route": "/",
+      "viewport": "390x844",
+      "label": "Mobile",
+      "file": "mobile.png",
+      "sha256": "f212ef631e33e52d93d7fffe96a9d6ff27354614af93ad79b2ee4cf570dac875",
+      "size_bytes": 331353,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    },
+    {
+      "index": 3,
+      "route": "/fleet",
+      "viewport": "1440x900",
+      "label": "Fleet Desktop",
+      "file": "fleet-desktop.png",
+      "sha256": "9cfadb17515d3a947cbb070c3f576b5821e86d91d8702d5c16e7edda3445bf32",
+      "size_bytes": 134789,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    },
+    {
+      "index": 4,
+      "route": "/fleet",
+      "viewport": "390x844",
+      "label": "Fleet Mobile",
+      "file": "fleet-mobile.png",
+      "sha256": "33b7de98c511c60cc75b07a7f862fb562e752b7b9de0363c298a60bcc5e8467e",
+      "size_bytes": 164258,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    }
+  ],
+  "defects": [],
+  "summary": "Both dashboard overviews render cleanly on desktop and mobile, with no visible clipping, overlap, or error states. The fleet captures show the Outcomes control but not its contents, so they do not verify the autonomy–quality matrix, maintenance trend, or Insights & Governance view.",
+  "summary_md": "### Visual Judge Verdict: **PASS**\n- **Deterministic:** `PASS` | **VLM (`gpt-6.2-astra`):** `PASS` | **Captures:** `4` (console: `0`, page: `0`, axe-blocking: `0`, axe-warnings: `0`)\n- **Summary:** Both dashboard overviews render cleanly on desktop and mobile, with no visible clipping, overlap, or error states. The fleet captures show the Outcomes control but not its contents, so they do not verify the autonomy–quality matrix, maintenance trend, or Insights & Governance view."
+}
