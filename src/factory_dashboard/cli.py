@@ -33,6 +33,7 @@ from factory_dashboard.models import (
     parse_coder_base_path,
 )
 from factory_dashboard.outcomes_econ import read_litellm_window_spend
+from factory_dashboard.outcomes_roi import audit_state
 from factory_dashboard.security import build_security_policy, parse_external_access_url
 from factory_dashboard.server import DashboardApp, create_server
 from factory_dashboard.telemetry import (
@@ -269,6 +270,7 @@ class _WorkspaceDashboardApp(DashboardApp):
         add_workspace_outcome_evidence(
             data, self.config.state_dir, repo, now, load_litellm_spend=self._load_litellm_spend
         )
+        data["secret_audit"] = audit_state(self.config.state_dir).to_dict()
         return data
 
 

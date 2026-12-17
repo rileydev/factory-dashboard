@@ -817,6 +817,8 @@ class LineSurvival:
     n: int
     raw: float | None
     unplanned: float | None
+    eligible_lines: int = field(default=0, compare=False)
+    surviving_lines: int = field(default=0, compare=False)
 
 
 @dataclass(frozen=True)
@@ -1602,7 +1604,13 @@ class _Audit:
         unplanned = (
             sum(a.unplanned_surviving_lines[days] for a in counted) / eligible if eligible else None
         )
-        return LineSurvival(len(members), raw, unplanned)
+        return LineSurvival(
+            len(members),
+            raw,
+            unplanned,
+            eligible,
+            sum(a.unplanned_surviving_lines[days] for a in counted),
+        )
 
     def _qar(self, audits: Mapping[str, OutcomeAudit], days: int) -> tuple[Rate, int]:
         """Qualified autonomy over matured factory shipments, with a pending count."""
@@ -1692,6 +1700,11 @@ def _outcome_updates(report: RepoAuditReport) -> list[dict[str, Any]]:
                 "test_del_warning": int(audit.test.warning) if audit.test is not None else None,
                 "survived_7d": int(audit.survived[7]) if age >= 7 * DAY else None,
                 "survived_30d": int(audit.survived[30]) if mature else None,
+                "survived_90d": int(audit.survived[90]) if age >= 90 * DAY else None,
+                "unplanned_line_survival_90d": audit.unplanned_line_survival[90]
+                if age >= 90 * DAY
+                else None,
+                "skip_marker_delta": audit.test.skip_marker_delta if audit.test else None,
                 "cfr_flag_30d": int(audit.failed[30]) if mature else None,
                 "unplanned_line_survival_30d": audit.unplanned_line_survival[30]
                 if mature
@@ -1734,9 +1747,38 @@ def _retained_attributions(
 def _persist_report(
     db: sqlite3.Connection, report: RepoAuditReport, audited_ids: Sequence[str] = ()
 ) -> None:
-    ids = set(audited_ids or (o.outcome_id for o in report.outcomes))
-    ids.difference_update(report.incomplete_outcome_ids)
-    if report.incomplete_outcome_ids and not report.outcomes:
+    if not report.outcomes and (
+        report.unresolved or report.skipped_commits or report.incomplete_outcome_ids
+    ):
+        return
+    generated = _utc(report.generated)
+    previous = db.execute(
+        "SELECT generated_utc FROM quality_reports WHERE repo_slug = ?", (report.repo_slug,)
+    ).fetchone()
+    if previous and previous["generated_utc"] > generated:
+        return
+    summary = {
+        "repo_slug": report.repo_slug,
+        "generated_utc": generated,
+        "cfr": _group_windows(report.cfr),
+        "pr_survival": _group_windows(report.pr_survival),
+        "line_survival": _group_windows(report.line_survival),
+        "qar": {days: asdict(rate) for days, rate in report.qar.items()},
+        "qar_pending": report.qar_pending,
+        "gate_relaxed": asdict(report.gate_relaxed),
+        "unresolved": report.unresolved,
+        "skipped_commits": report.skipped_commits,
+    }
+    db.execute(
+        """
+        INSERT INTO quality_reports VALUES (?, ?, ?)
+        ON CONFLICT (repo_slug) DO UPDATE SET generated_utc = excluded.generated_utc,
+            summary = excluded.summary
+        WHERE excluded.generated_utc >= quality_reports.generated_utc
+        """,
+        (report.repo_slug, summary["generated_utc"], json.dumps(summary)),
+    )
+    if not report.outcomes:
         return
     hour = report.generated.astimezone(dt.UTC).replace(minute=0, second=0, microsecond=0)
     governance = {
@@ -1745,6 +1787,8 @@ def _persist_report(
         "override_cfr": report.cfr[(30, "override")].rate,
         "clean_cfr": report.cfr[(30, "clean")].rate,
     }
+    ids = set(audited_ids or (o.outcome_id for o in report.outcomes))
+    ids.difference_update(report.incomplete_outcome_ids)
     for chunk in batched(ids, 500):
         db.execute(
             "DELETE FROM failure_attributions WHERE repo_slug = ? "
@@ -1779,6 +1823,11 @@ def _persist_report(
         SET test_del_warning = COALESCE(:test_del_warning, test_del_warning),
             survived_7d = COALESCE(:survived_7d, survived_7d),
             survived_30d = COALESCE(:survived_30d, survived_30d),
+            survived_90d = COALESCE(:survived_90d, survived_90d),
+            unplanned_line_survival_90d = CASE
+                WHEN :survived_90d IS NOT NULL THEN :unplanned_line_survival_90d
+                ELSE unplanned_line_survival_90d END,
+            skip_marker_delta = COALESCE(:skip_marker_delta, skip_marker_delta),
             cfr_flag_30d = COALESCE(:cfr_flag_30d, cfr_flag_30d),
             unplanned_line_survival_30d = CASE
                 WHEN :survived_30d IS NOT NULL THEN :unplanned_line_survival_30d
@@ -1789,6 +1838,13 @@ def _persist_report(
     )
 
 
+def _group_windows(metrics: Mapping[tuple[int, str], Rate | LineSurvival]) -> dict:
+    windows: dict[int, dict[str, Any]] = defaultdict(dict)
+    for (days, segment), metric in metrics.items():
+        windows[days][segment] = asdict(metric)
+    return windows
+
+
 def _write_report(path: Path, report: RepoAuditReport) -> None:
     """Publish the report as JSON beside its mirror."""
     data = asdict(report)
@@ -1797,6 +1853,12 @@ def _write_report(path: Path, report: RepoAuditReport) -> None:
         for (days, segment), metric in data[name].items():
             windows[days][segment] = metric
         data[name] = windows
+    for item in data["outcomes"]:
+        if item["test"] is not None:
+            test = item["test"]
+            test["skip_marker_delta"] = test["skip_marker_added"] - test["skip_marker_removed"]
+    for test in data["test_flags"]:
+        test["skip_marker_delta"] = test["skip_marker_added"] - test["skip_marker_removed"]
     staging = None
     try:
         with tempfile.NamedTemporaryFile(

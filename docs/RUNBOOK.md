@@ -67,9 +67,9 @@ Both the single-factory (`--print-systemd-unit` or `--install-systemd`) and flee
 Select **Outcomes** on the workspace or Fleet dashboard. The UI refreshes every 15 seconds while the panel is open.
 
 - **Outcomes & Flow** shows stage timings, live queue aging, utilization and starvation history, and convoy delivery and forecasts.
-- **Autonomy & Quality** shows the autonomy ladder, steering and reviewer metrics, wave babysitting, and quality and survival cohorts.
-- **Economics & Mix** shows direct costs, estimated hours saved, spend yield, and investment mix for the combined, agent, and human cohorts.
-- **Governance** shows policy checks and CSV downloads. Fleet also shows the workspace coverage and governance matrix.
+- **Autonomy & Quality** shows the autonomy ladder, steering and reviewer metrics, wave babysitting, and quality and survival cohorts. Fleet adds the **Autonomy × Quality matrix** by repository and wave, with 30-day PR survival and steering actions per shipped outcome.
+- **Economics & Mix** shows direct costs, estimated hours saved, spend yield, and investment mix for the combined, agent, and human cohorts. Fleet adds the **Maintenance erosion** chart and **Treadmill Alert**.
+- **Governance** shows policy checks and CSV downloads. Fleet adds **Ranked recoverable waste**, the **Intervention stratified ROI ledger**, repository policy checks, and workspace coverage.
 
 | Scope | JSON | CSV |
 | --- | --- | --- |
@@ -85,3 +85,22 @@ Workspace JSON and CSV share a 10-second cache. When the workspace JSON exceeds 
 If Fleet coverage is incomplete, start with the workspace matrix. `stopped` workspaces are skipped. `unsupported` indicates the workspace returned HTTP 404 or 501 or reported a different schema version. `unavailable` covers fetch or collection failures. Check `/api/outcomes` directly on a running workspace to distinguish an endpoint problem from a Fleet polling problem. Inspect `error` and `discovery_error` in JSON even when HTTP returns 200. Fleet returns an error when reporting workspaces disagree on `window_days`. Some aggregate percentiles are unavailable when Fleet lacks the underlying observations.
 
 For Governance isolation checks, the audit looks for `HINDSIGHT_DISABLED=1` and `HTA_JEV_GATES_ENABLED=off` across the city configuration, drain service configuration, and dashboard process environment. A missing reading appears as a dash. The Outcomes routes redact the configured `GH_TOKEN` value from JSON keys and values and from CSV data when it is present in the serving process environment.
+
+### Fleet history and diagnostics
+
+Set `--outcomes-db` or `FACTORY_DASHBOARD_OUTCOMES_DB` on Fleet to a persistent SQLite warehouse path. The views combine live evidence with warehouse outcomes, waste events, deployment records, and Git quality reports. If the historical read fails, inspect `warehouse_error` in the JSON and check the warehouse path and Fleet service permissions. The response can still contain live evidence. For mature quality and ROI evidence, run `python -m factory_dashboard.fleet_git_audit --state-dir <audit-state-dir> --outcomes-db <fleet-db> --repo <owner/repo>` against the same database. Repeat `--repo` for each repository and add `--once` for a single pass.
+
+The Fleet Outcomes JSON includes these views. `GET /api/fleet/insights` and `GET /api/fleet/interventions` return the ranked waste and intervention ledger respectively. Both routes support `HEAD` and use the same base path as the Fleet Outcomes route. Set `--human-hourly-rate` or `FACTORY_DASHBOARD_HUMAN_HOURLY_RATE` on Fleet to price human steering and time savings. The default is $150 per hour.
+
+**Maintenance erosion** plots daily trailing 14-day shares for product maintenance (bug fixes and keep-the-lights-on work) and factory internal tax. A warning fires when product maintenance exceeds 45% in both of the last two seven-day periods or rises by at least 10 percentage points week over week. A critical alert fires when maintenance and rework account for at least 70% of the increase in output between the two 14-day periods, or when maintenance and steering exceed 60% of measured human time. Check the priced shipment count when reading the shares.
+
+**Ranked recoverable waste** uses the last 30 days of recurring chair disagreement, draft-polish churn, harness exceptions, visual flakes, and human `/retry` events. Open the available PR, Bead, or transcript links to inspect examples. Monthly estimates use observed cash and priced steering time. Retry dwell is shown as elapsed time. Clusters can share costs, so adding their estimates can double-count spend.
+
+**Intervention stratified ROI ledger** uses successful, non-transient GitHub deployments with a `pack_sha` or `effective_config_sha`. The deployment payload can set `repo_scope` to `owner/repo` or `*` for Fleet-wide scope. The ledger compares attested factory shipments within matched repository, lane, and complexity strata, using up to 14 days on either side of the deployment. Each repository's adjacent deployments bound its own window and monthly savings estimate. Cost estimates need at least three priced outcomes per side in each usable stratum, with at least ten per side overall. Quality and autonomy also use matched outcomes without prices. An explicit gate or test-integrity failure counts on any attested post-deployment shipment in its repository's window. Expand an intervention to see its strata and verdict reason.
+
+- `PENDING` means the post-deployment window and its 30-day quality maturity are still in progress.
+- `INCONCLUSIVE` means the mature comparison has insufficient matched outcomes or evidence, or the confidence intervals did not establish savings and quality non-regression.
+- `FALSE_ECONOMY_REJECT` means quality, autonomy, or required gate integrity regressed.
+- `ACCEPTED` means the 95% confidence interval supports positive savings and the quality and autonomy checks passed. Rolling back a repository removes its contribution to **Verified Monthly Savings**. When configured, the Fleet warehouse retains mature verdicts, estimates, confidence intervals, and per-repository contributions after shipment evidence expires.
+
+The repository policy matrix shows **Unavailable** when it lacks enough evidence for a check. The state artifact secret audit reports counts only. Workspace `secret_audit.complete` indicates whether the bounded scan completed, and Fleet combines available workspace findings with its own host scan under `secret_audit.fleet_violations`.

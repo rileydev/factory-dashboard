@@ -779,8 +779,237 @@
     }));
   }
 
+  function chartText(svg, text, x, y, attrs) {
+    var label = svgEl("text", { x: x, y: y, ...(attrs || {}) });
+    label.textContent = text;
+    svg.append(label);
+  }
+  function renderAutonomyMatrix(root, data) {
+    var card = outcomeCard(root, "Autonomy × Quality matrix", true);
+    var points = list(data.autonomy_trajectory).filter(function (p) {
+      return Number.isFinite(p.tar_pct) && Number.isFinite(p.survival_pct);
+    });
+    var qualityMin = Math.max(0, Math.min(70, ...points.map(function (p) {
+      return 10 * Math.floor(p.survival_pct / 10);
+    })));
+    var left = 54, right = 650, top = 24, bottom = 274;
+    function x(pct) { return left + (right - left) * Math.max(0, Math.min(100, pct)) / 100; }
+    function y(pct) { return bottom - (bottom - top) * (pct - qualityMin) / (100 - qualityMin); }
+    var tx = x(60), ty = y(90);
+    var svg = svgEl("svg", { viewBox: "0 0 672 322", class: "phase3-chart",
+      role: "img", "aria-label": "Autonomy and 30-day PR survival by repository and wave" });
+    var quadrants = [
+      [left, top, tx - left, ty - top, "over-gated", "Over-Gated Grind"],
+      [tx, top, right - tx, ty - top, "autonomous", "True Autonomous Factory"],
+      [left, ty, tx - left, bottom - ty, "broken", "Broken Pipeline"],
+      [tx, ty, right - tx, bottom - ty, "silent", "Silent Defect Factory"],
+    ];
+    quadrants.forEach(function (q) {
+      svg.append(svgEl("rect", { x: q[0], y: q[1], width: q[2], height: q[3], class: q[4] }));
+      chartText(svg, q[5], q[0] + 7, q[1] + 16);
+    });
+    [qualityMin, 90, 100].forEach(function (p) {
+      chartText(svg, p + "%", left - 8, y(p) + 4, { "text-anchor": "end" });
+    });
+    [0, 60, 100].forEach(function (p) {
+      chartText(svg, p + "%", x(p), bottom + 18, { "text-anchor": "middle" });
+    });
+    chartText(svg, "30d PR survival", left, 15);
+    chartText(svg, "True autonomy rate (L0 + L1)", (left + right) / 2, 313, { "text-anchor": "middle" });
+    var defs = svgEl("defs"), marker = svgEl("marker", {
+      id: "phase3-arrow", markerWidth: 8, markerHeight: 8, refX: 7, refY: 4,
+      orient: "auto", markerUnits: "userSpaceOnUse"
+    });
+    marker.append(svgEl("path", { d: "M0 0 L8 4 L0 8 Z", class: "trajectory-head" }));
+    defs.append(marker);
+    svg.append(defs);
+    var previous = new Map();
+    points.slice().sort(function (a, b) {
+      return String(a.end_utc).localeCompare(String(b.end_utc));
+    }).forEach(function (p) {
+      var before = previous.get(p.repo_slug);
+      if (before && (before.tar_pct !== p.tar_pct || before.survival_pct !== p.survival_pct)) {
+        var x1 = x(before.tar_pct), y1 = y(before.survival_pct);
+        var dx = x(p.tar_pct) - x1, dy = y(p.survival_pct) - y1;
+        var length = Math.hypot(dx, dy), clearance = Math.min(17, length / 2);
+        svg.append(svgEl("line", { x1: x1, y1: y1,
+          x2: x1 + dx * (1 - clearance / length), y2: y1 + dy * (1 - clearance / length),
+          class: "trajectory-line", "marker-end": "url(#phase3-arrow)" }));
+      }
+      previous.set(p.repo_slug, p);
+    });
+    points.forEach(function (p) {
+      var color = p.hspao == null ? "#b7c4d6" : p.hspao <= .5 ? "#56d7a6"
+        : p.hspao <= 1.5 ? "#ffd27a" : "#ff838b";
+      var point = svgEl("circle", { cx: x(p.tar_pct), cy: y(p.survival_pct),
+        r: Math.min(14, 4 + Math.sqrt(Math.max(0, num(p.outcome_points)))),
+        fill: color, class: "trajectory-point" });
+      var title = svgEl("title");
+      title.textContent = [p.repo_slug, p.wave, percent(p.tar_pct), percent(p.survival_pct)].join(" · ");
+      point.append(title);
+      svg.append(point);
+    });
+    card.append(svg);
+    if (points.length) {
+      card.append(el("p", "Bubble size shows shipped points. Green marks ≤0.5 steering actions per outcome, amber ≤1.5, red >1.5, and gray unavailable.", "muted"));
+      outcomeTable(card, "Repository and wave trajectories",
+        ["Repository", "Wave", "TAR", "PR survival", "Unplanned line survival", "Steering / outcome", "Audited / mature"],
+        points.map(function (p) {
+          return [p.repo_slug, p.wave, percent(p.tar_pct), percent(p.survival_pct),
+            percent(p.line_survival_pct), fmt(p.hspao, 2), fmt(p.n) + " / " + fmt(p.matured_n)];
+        }));
+    } else { card.append(el("p", "No mature repository or wave audits yet.", "muted")); }
+  }
+
+  function renderErosion(root, erosion) {
+    var card = outcomeCard(root, "Maintenance erosion", true);
+    var trend = list(erosion.trend);
+    if (erosion.treadmill_alert) {
+      card.append(badge("Treadmill Alert · " + (erosion.severity || "warning"),
+        erosion.severity === "critical" ? "bad" : "warn"));
+    }
+    var svg = svgEl("svg", { viewBox: "0 0 640 190", class: "phase3-chart",
+      role: "img", "aria-label": "14-day product maintenance share and factory internal tax trend with 45 percent threshold" });
+    var threshold = erosion.threshold_pct ?? 45;
+    function y(p) { return 153 - 1.35 * Math.max(0, Math.min(100, p)); }
+    function x(i) { return 43 + 577 * i / Math.max(1, trend.length - 1); }
+    [0, threshold, 100].forEach(function (p) {
+      svg.append(svgEl("line", { x1: 43, x2: 620, y1: y(p), y2: y(p),
+        class: p === threshold ? "erosion-threshold" : "phase3-gridline" }));
+      chartText(svg, p + "%", 36, y(p) + 4, { "text-anchor": "end" });
+    });
+    var series = [
+      ["prod_maint_pct", "Product maintenance share", "#55c7ff"],
+      ["factory_tax_pct", "Factory internal tax", "#d7a5ff"]
+    ];
+    var legend = el("ul", null, "outcomes-legend");
+    series.forEach(function (item) {
+      var path = "", next = "M";
+      trend.forEach(function (p, i) {
+        if (Number.isFinite(p[item[0]])) {
+          path += next + x(i) + " " + y(p[item[0]]) + " ";
+          next = "L";
+        } else { next = "M"; }
+      });
+      svg.append(svgEl("path", { d: path, fill: "none", stroke: item[2], "stroke-width": 2.5 }));
+      var key = el("li");
+      key.append(colorKey(item[2]), el("span", item[1]));
+      legend.append(key);
+    });
+    if (trend.length) {
+      chartText(svg, String(trend[0].end_utc || "").slice(0, 10), 43, 178);
+      chartText(svg, String(trend.at(-1).end_utc || "").slice(0, 10), 620, 178, { "text-anchor": "end" });
+    }
+    card.append(svg, legend);
+    description(card, [["Product maintenance share", percent(erosion.prod_maint_pct)],
+      ["Factory internal tax share", percent(erosion.factory_tax_pct)],
+      ["Treadmill ratio", fmt(erosion.treadmill_ratio, 2)],
+      ["Week-over-week change", erosion.wow_pp == null ? "—" : fmt(erosion.wow_pp, 1) + " pp"],
+      ["Priced outcomes (last 14 days)", fmt(erosion.priced_n) + " / " + fmt(erosion.n)]]);
+  }
+
+  function beadLink(repo, bead) {
+    if (!bead) { return el("span", "—", "muted"); }
+    if (!/^[\w.-]+\/[\w.-]+$/.test(repo || "")) { return el("span", bead); }
+    return safeLink("https:" + "//github.com/" + repo + "/issues?q=" + encodeURIComponent(bead), bead);
+  }
+  function transcriptLink(uri, number) {
+    var label = "EXP-01 transcript " + number;
+    if (typeof uri === "string" && /^b2:\/\/[^\s<>]+$/.test(uri)) {
+      var link = el("a", label);
+      link.href = uri;
+      return link;
+    }
+    return safeLink(uri, label);
+  }
+  function renderInsights(root, data) {
+    var card = outcomeCard(root, "Ranked recoverable waste", true);
+    var insights = list(data.insights);
+    if (!insights.length) { card.append(el("p", "No recurring waste clusters observed.", "muted")); }
+    else {
+      card.append(el("p", "Monthly estimates use observed cash and steering at " +
+        money(data.roi_human_hourly_rate_usd) + " per hour. Clusters can share underlying costs.", "muted"));
+      var ranked = el("ol", null, "waste-list");
+      insights.forEach(function (insight) {
+        var item = el("li"), title = el("h4", insight.title || insight.category);
+        item.append(title, el("p", money(insight.monthly_recoverable_usd) + " / month · " +
+          fmt(insight.n) + " observations · " + money(insight.cash_usd) + " cash observed"));
+        var examples = list(insight.examples), links = el("div", null, "phase3-links");
+        if (insight.dwell_s > 0) { item.append(el("p", "Elapsed /retry dwell · " + duration(insight.dwell_s))); }
+        examples.forEach(function (example) {
+          var repo = example.repo_slug;
+          if (/^[\w.-]+\/[\w.-]+$/.test(repo || "") && Number.isInteger(example.pr_number)) {
+            links.append(safeLink("https:" + "//github.com/" + repo + "/pull/" + example.pr_number,
+              repo + " #" + example.pr_number));
+          }
+          if (example.bead_id) { links.append(beadLink(repo, example.bead_id)); }
+        });
+        list(insight.b2_uris).forEach(function (uri, index) { links.append(transcriptLink(uri, index + 1)); });
+        // Each Bead keeps its own repository; a bare ID has no repository to link to.
+        var refs = Array.isArray(insight.linked_bead_refs)
+          ? insight.linked_bead_refs
+          : list(insight.linked_beads).map(function (bead) { return { bead_id: bead }; });
+        refs.forEach(function (ref) { links.append(beadLink(ref.repo_slug, ref.bead_id)); });
+        item.append(links);
+        ranked.append(item);
+      });
+      card.append(ranked);
+    }
+
+    var ledger = outcomeCard(root, "Intervention stratified ROI ledger", true);
+    description(ledger, [["Verified Monthly Savings", money(data.verified_savings_usd_mo)]]);
+    function effect(row, key, formatter, intervalKey) {
+      var ci = row.confidence_intervals?.[intervalKey || key];
+      return formatter(row[key]) + (Array.isArray(ci) ? " [" + ci.map(formatter).join(", ") + "]" : "");
+    }
+    outcomeTable(ledger, "Intervention comparisons",
+      ["Intervention", "Deployed", "Pre / post", "Δ cash (95% CI)", "Δ human time (95% CI)",
+        "Δ rework (95% CI)", "Quality / autonomy gate", "Verdict", "Verified savings / mo"],
+      list(data.interventions).map(function (r) {
+        var detail = el("details"), summary = el("summary", [r.repo_scope, r.category || r.intervention_id].join(" · "));
+        detail.append(summary, el("p", "Pack " + fmt(r.pack_sha)), el("p", "Config " + fmt(r.effective_config_sha)));
+        if (r.hypothesis) { detail.append(el("p", r.hypothesis)); }
+        if (r.linked_bead_id) { detail.append(beadLink(r.repo_scope, r.linked_bead_id)); }
+        list(r.strata).forEach(function (stratum) {
+          detail.append(el("p", [stratum.repo, stratum.lane, stratum.complexity_tier,
+            stratum.n_pre + " / " + stratum.n_post].join(" · ")));
+        });
+        Object.entries(r.quality_deltas_pp || {}).forEach(function (entry) {
+          detail.append(el("p", entry[0].replaceAll("_", " ") + " · " + fmt(entry[1], 1) + " pp"));
+        });
+        if (r.reason) { detail.append(el("p", r.reason)); }
+        var rollbacks = Object.entries(r.repo_rollbacks || {});
+        if (r.rolled_back_ts) {
+          detail.append(el("p", "Rolled back " + dateValue(r.rolled_back_ts) +
+            " · no longer counted in current savings"));
+        } else {
+          rollbacks.forEach(function (entry) {
+            detail.append(el("p", entry[0] + " rolled back " + dateValue(entry[1].deployed_ts)));
+          });
+        }
+        var savings = r.verdict === "ACCEPTED" ? effect(r, "verified_savings_usd_mo", money) : "—";
+        if (r.verdict === "ACCEPTED" && r.rolled_back_ts) { savings += " (rolled back)"; }
+        else if (r.verdict === "ACCEPTED" && rollbacks.length) {
+          savings += " · " + money(r.current_savings_usd_mo) + " active";
+        }
+        return [detail, dateValue(r.deployed_ts), fmt(r.n_pre) + " / " + fmt(r.n_post),
+          effect(r, "delta_c_direct_pct", percent), effect(r, "delta_h_proxy_pct", percent),
+          effect(r, "delta_rework_mult", function (v) { return fmt(v, 2); }),
+          policyBadge(r.quality_non_regression_ok),
+          badge(r.verdict || "PENDING", r.verdict === "ACCEPTED" ? "ok"
+            : r.verdict === "FALSE_ECONOMY_REJECT" ? "bad" : "muted"),
+          savings];
+      }));
+  }
+
+  function policyBadge(value) {
+    return badge(value == null ? "Unavailable" : value ? "Pass" : "Breach",
+      value == null ? "muted" : value ? "ok" : "bad");
+  }
+
   function renderQuality(root, data, state) {
     var s = data.scorecard || {}, a = s.autonomy || {}, q = s.quality || {}, g = s.governance || {};
+    if (Array.isArray(data.autonomy_trajectory)) { renderAutonomyMatrix(root, data); }
     var ladder = outcomeCard(root, "Autonomy ladder", true);
     var audit = outcomeCard(root, "Outcome audit", true), rows = el("div");
     var controls = el("div", null, "controls");
@@ -819,10 +1048,28 @@
     description(outcomeCard(root, "Wave babysitting"), [["Pauses", fmt(wave.pauses)],
       ["Budget stops", fmt(wave.budget_stops)], ["Circuit breakers", fmt(wave.circuit_breakers)],
       ["Mid-wave harness fixes", fmt(wave.mid_wave_harness_fixes)]]);
-    outcomeTable(outcomeCard(root, "Quality & survival cohorts", true), "Quality cohorts",
-      ["Cohort", "30d CFR", "PR survival", "Unplanned line survival", "Mature sample"],
-      [["Agent", percent(q.cfr_30d_agent_pct), "—", "—", "—"], ["Human", percent(q.cfr_30d_human_pct), "—", "—", "—"],
-        ["Combined", "—", percent(q.pr_survival_30d_pct), percent(q.line_survival_30d_unplanned_pct), fmt(q.matured_n)]]);
+    var cohorts = outcomeCard(root, "Quality & survival cohorts", true);
+    if (data.quality_cohorts) {
+      var qualityRows = [];
+      [7, 30, 90].forEach(function (days) {
+        ["Agent", "Human", "All"].forEach(function (name) {
+          var r = data.quality_cohorts[days]?.[name.toLowerCase()] || {};
+          qualityRows.push([name, days + "d", percent(r.cfr_pct), percent(r.pr_survival_pct),
+            percent(r.unplanned_line_survival_pct), fmt(r.survival_n) + " / " + fmt(r.matured_n)]);
+        });
+      });
+      outcomeTable(cohorts, "Matured quality cohorts",
+        ["Cohort", "Window", "CFR", "PR survival", "Unplanned line survival", "Audited / mature"], qualityRows);
+      description(cohorts, [14, 30].map(function (days) {
+        var qar = data.qar?.[days];
+        return [days + "d QAR", percent(qar?.pct) + " · n=" + fmt(qar?.n) + " · pending " + fmt(qar?.pending)];
+      }));
+    } else {
+      outcomeTable(cohorts, "Quality cohorts",
+        ["Cohort", "30d CFR", "PR survival", "Unplanned line survival", "Mature sample"],
+        [["Agent", percent(q.cfr_30d_agent_pct), "—", "—", "—"], ["Human", percent(q.cfr_30d_human_pct), "—", "—", "—"],
+          ["Combined", "—", percent(q.pr_survival_30d_pct), percent(q.line_survival_30d_unplanned_pct), fmt(q.matured_n)]]);
+    }
   }
 
   function renderEconomics(root, data, state) {
@@ -898,9 +1145,39 @@
     mix.append(select, chart);
     description(mix, [["Product maintenance share", percent(investment.prod_maint_pct)],
       ["Factory internal tax", percent(investment.factory_tax_pct)]]);
+    if (data.erosion) { renderErosion(root, data.erosion); }
   }
 
   function renderGovernance(root, data, endpoint) {
+    if (Array.isArray(data.governance_matrix)) {
+      renderInsights(root, data);
+      var policy = outcomeCard(root, "Governance policy matrix", true);
+      var policies = [
+        ["AWS RunsOn", "runson"], ["Protected paths", "protected_paths"], ["Secret scrub", "secrets"],
+        ["A4 + Hindsight disabled", "a4_hindsight"], ["Socket security", "socket"],
+        ["Visual / axe", "visual_axe"], ["Test deletion / skip markers", "test_integrity"]
+      ];
+      outcomeTable(policy, "Repository policy compliance",
+        ["Repository", "GitHub-hosted min", ...policies.map(function (p) { return p[0]; })],
+        data.governance_matrix.map(function (r) {
+          return [r.repo_slug, fmt(r.github_hosted_minutes, 1), ...policies.map(function (p) {
+            return policyBadge(r[p[1]]);
+          })];
+        }));
+      var violations = data.secret_audit?.fleet_violations;
+      description(policy, [["State secret violations", fmt(violations)],
+        ["Fleet host artifacts scanned", fmt(data.secret_audit?.scanned_files)]]);
+      var flaggedTests = data.governance_matrix.flatMap(function (repo) {
+        return list(repo.test_flags).map(function (row) {
+          return [repo.repo_slug, fmt(row.pr_number), beadLink(repo.repo_slug, row.bead_id),
+            row.test_del_warning ? "Breach" : "—", fmt(row.skip_marker_delta)];
+        });
+      });
+      if (flaggedTests.length) {
+        outcomeTable(policy, "Test integrity findings",
+          ["Repository", "PR", "Bead", "Test guardrail", "Skip marker delta"], flaggedTests);
+      }
+    }
     var card = outcomeCard(root, "Governance policy checks", true);
     var s = data.scorecard || {}, g = s.governance || {}, config = data.config_compliance || {};
     function yesNo(value) { return value == null ? "—" : value ? "Pass" : "Breach"; }
@@ -908,7 +1185,18 @@
       ["JEV gates off", yesNo(config.jev_gates_off)], ["Retired model calls", fmt(g.retired_model_calls)],
       ["Chair disagreement", percent(g.chair_disagreement_pct)], ["Harness exceptions", percent(g.harness_exception_pct)],
       ["Visual checks passed", percent(data.visual?.deterministic_pass_pct)],
-      ["Blocking axe findings", data.visual?.rounds ? fmt(data.visual.axe_blocking_count) : "—"]]);
+      ["Blocking axe findings", data.visual?.rounds ? fmt(data.visual.axe_blocking_count) : "—"],
+      ["Flaky CI", percent(data.governance?.flaky_ci_pct)], ["Flaky visual", percent(data.governance?.flaky_visual_pct)]]);
+    if (list(data.quality_audits).length) {
+      outcomeTable(card, "Override and clean change failures",
+        ["Repository", "Override CFR (30d)", "Clean CFR (30d)"], data.quality_audits.map(function (report) {
+          function changeFailures(segment) {
+            var metric = report.cfr?.[30]?.[segment];
+            return percent(metric?.rate == null ? null : metric.rate * 100) + " · n=" + fmt(metric?.n);
+          }
+          return [report.repo_slug, changeFailures("override"), changeFailures("clean")];
+        }));
+    }
     var rejections = Object.entries(data.chairs?.directional_rejections || {});
     if (rejections.length) {
       outcomeTable(card, "Chair disagreements", ["Chair", "Sole request for changes"], rejections);
@@ -972,7 +1260,9 @@
     function setup() {
       tabs = {}; panels = {};
       OUTCOME_VIEWS.forEach(function (pair, index) {
-        var view = pair[0], tab = el("button", pair[1]), panel = el("div");
+        var view = pair[0], label = view === "governance" && root.hasAttribute("data-fleet-outcomes")
+          ? "Insights & Governance" : pair[1];
+        var tab = el("button", label), panel = el("div");
         tab.type = "button"; tab.id = "outcomes-tab-" + view; panel.id = "outcomes-view-" + view;
         tab.setAttribute("role", "tab"); tab.setAttribute("aria-controls", panel.id);
         panel.setAttribute("role", "tabpanel"); panel.setAttribute("aria-labelledby", tab.id);
@@ -1001,7 +1291,8 @@
         var detail = [(data.window_days || 30) + "-day outcome window"];
         if (coverage.length) { detail.push(reporting + " of " + coverage.length + " workspaces reporting"); }
         if (data.pr_feed_available === false) { detail.push("Live queue coverage incomplete · PR feed unavailable"); }
-        if (data.details_truncated) { detail.push("Workspace detail limited on the JSON feed"); }
+        if (data.warehouse_error) { detail.push(data.warehouse_error); }
+      if (data.details_truncated) { detail.push("Workspace detail limited on the JSON feed"); }
         if (data.error || data.discovery_error) { detail.push(data.error || data.discovery_error); }
         $("outcomes-status").textContent = detail.join(" · ");
         renderCurrent();

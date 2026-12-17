@@ -183,6 +183,7 @@ class ChairStats(_Serializable):
     harness_exception_count: int
     drain_run_count: int
     harness_exception_pct: float | None
+    disagreements: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -626,6 +627,7 @@ def read_chair_metrics(
     """Compare decisive chair verdicts in the same bead and review round."""
     scope = set(bead_ids) if bead_ids is not None else None
     reviews: dict[tuple[str, int], dict[str, str]] = defaultdict(dict)
+    timestamps: dict[tuple[str, int], str] = {}
     findings: dict[str, Counter[str]] = defaultdict(Counter)
     chair_one_first_round: Counter[str] = Counter()
     for bead_id, match, raw in _review_artifacts(state_dir, _CHAIR_FILE, scope):
@@ -639,6 +641,9 @@ def read_chair_metrics(
         verdict = review.summary.verdict
         if verdict:
             reviews[bead_id, round_num][chair] = verdict
+            if ts:
+                key = bead_id, round_num
+                timestamps[key] = max(timestamps.get(key, ""), ts)
             if round_num == 1 and (
                 chair == "chair1" or chair.startswith(("chair1-", "chair1_", "chair1."))
             ):
@@ -647,15 +652,26 @@ def read_chair_metrics(
 
     paired = disagreements = 0
     rejecting_chairs: Counter[str] = Counter()
-    for verdicts in reviews.values():
+    disagreement_events = []
+    for (bead, number), verdicts in reviews.items():
         if len(verdicts) != 2:
             continue
         paired += 1
         if set(verdicts.values()) == {"APPROVE", "REQUEST_CHANGES"}:
             disagreements += 1
-            rejecting_chairs.update(
+            rejecting = next(
                 chair for chair, verdict in verdicts.items() if verdict == "REQUEST_CHANGES"
             )
+            rejecting_chairs[rejecting] += 1
+            if timestamp := timestamps.get((bead, number)):
+                disagreement_events.append(
+                    {
+                        "bead_id": bead,
+                        "round_num": number,
+                        "ts_utc": timestamp,
+                        "chair_verdicts": verdicts,
+                    }
+                )
     skew = max(rejecting_chairs.values()) / disagreements if disagreements else None
     first_round_approval_pct = _pct(chair_one_first_round["APPROVE"], chair_one_first_round.total())
 
@@ -690,6 +706,7 @@ def read_chair_metrics(
         harness_exception_count=exceptions,
         drain_run_count=run_count,
         harness_exception_pct=_pct(exceptions, run_count),
+        disagreements=tuple(sorted(disagreement_events, key=lambda event: event["ts_utc"])[-300:]),
     )
 
 
