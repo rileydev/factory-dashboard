@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "verdict": "PASS",
+  "deterministic_ok": true,
+  "vlm_verdict": "PASS",
+  "model": "gpt-6.2-astra",
+  "bead_id": "fd-quz",
+  "ts_utc": "2026-12-17T09:24:41Z",
+  "totals": {
+    "captures": 4,
+    "console_errors": 0,
+    "page_errors": 0,
+    "axe_blocking": 0,
+    "axe_warnings": 0
+  },
+  "captures": [
+    {
+      "index": 1,
+      "route": "/",
+      "viewport": "1440x900",
+      "label": "Desktop",
+      "file": "desktop.png",
+      "sha256": "f2536d999a4d00a16aedeb5eadf790428e7e9212f265ee13b4ea34b38d203df3",
+      "size_bytes": 286815,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    },
+    {
+      "index": 2,
+      "route": "/",
+      "viewport": "390x844",
+      "label": "Mobile",
+      "file": "mobile.png",
+      "sha256": "5d6abf5ca6b298ad5ed1363f3d8b93cb978491cfcd88cc453401cbce1f65b647",
+      "size_bytes": 330228,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    },
+    {
+      "index": 3,
+      "route": "/fleet",
+      "viewport": "1440x900",
+      "label": "Fleet Desktop",
+      "file": "fleet-desktop.png",
+      "sha256": "1326dd6e136281874a2e0a668fa9dca492c3f3581b838230367adef487db3322",
+      "size_bytes": 134800,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    },
+    {
+      "index": 4,
+      "route": "/fleet",
+      "viewport": "390x844",
+      "label": "Fleet Mobile",
+      "file": "fleet-mobile.png",
+      "sha256": "fced0032c5ced60d2641cfaee6faf31339329a0c442ae37162782212f516faa6",
+      "size_bytes": 164225,
+      "console_errors": 0,
+      "page_errors": 0,
+      "axe_blocking": 0,
+      "axe_warnings": 0,
+      "status": "PASS"
+    }
+  ],
+  "defects": [],
+  "summary": "Both routes render cleanly at desktop and mobile widths, with no visible crashes, clipping, or overlapping controls. The fleet captures show the overview with an Outcomes button; the matrix, erosion trend, and Insights & Governance tab are not shown and remain visually unverified.",
+  "summary_md": "### Visual Judge Verdict: **PASS**\n- **Deterministic:** `PASS` | **VLM (`gpt-6.2-astra`):** `PASS` | **Captures:** `4` (console: `0`, page: `0`, axe-blocking: `0`, axe-warnings: `0`)\n- **Summary:** Both routes render cleanly at desktop and mobile widths, with no visible crashes, clipping, or overlapping controls. The fleet captures show the overview with an Outcomes button; the matrix, erosion trend, and Insights & Governance tab are not shown and remain visually unverified."
+}
